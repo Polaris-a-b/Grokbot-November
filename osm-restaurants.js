@@ -5,25 +5,31 @@
 //
 // Returns up to 5 objects shaped exactly like the frontend contract:
 //   { name, rating: null, reviews: null, priceLevel: 1|2|3|4|null, address, distanceMeters, mapsUrl, openNow: boolean|null, why }
-// Throws on network / HTTP / Overpass errors so the caller can fall back to demo data.
-// Zero dependencies; uses global fetch / AbortSignal (Node 20+).
+// Throws on network / HTTP / Overpass errors (or when the 10 s budget runs out) so the caller can fall back.
+// Zero dependencies; uses global fetch / AbortSignal (Node 20+). Set OSM_DEBUG=1 to log which mirror answered.
 
-// Main server first, then public mirrors (all listed on wiki.openstreetmap.org/wiki/Overpass_API).
+// Main server plus public mirrors (all listed on wiki.openstreetmap.org/wiki/Overpass_API).
+// Two are raced at a time; recently failing mirrors are tried last.
 const ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
   'https://overpass.private.coffee/api/interpreter',
-  'https://overpass.kumi.systems/api/interpreter',
   'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
 ];
 const USER_AGENT = 'Grokbot-hackathon-demo/1.0 (OpenStreetMap restaurant lookup)';
-const TOTAL_TIMEOUT_MS = 15000;
-const HEDGE_DELAY_MS = 3000; // if a server hasn't answered by then, also ask the next mirror
-// Up to this radius we download every named restaurant in the area once (~1,500 places / ~700 KB for 3 km
-// of central SF) and cache it, so every later dish search near the same spot is instant and costs Overpass nothing.
-const AREA_MAX_RADIUS = 5000;
-const AREA_HEADROOM_M = 300; // fetch a bit wider so small moves still hit the cache
-const CACHE_TTL_MS = 30 * 60 * 1000;
-const CACHE_MAX_ENTRIES = 30;
+const TOTAL_BUDGET_MS = 10000; // hard cap for the whole call, across mirrors and both queries
+const PARALLEL_MIRRORS = 2;
+const HEDGE_AFTER_MS = 4000; // still no answer from the two? also ask one more mirror
+const MATCH_LIMIT = 60; // `out center tags 60` for the cuisine/name-filtered query…
+const NEAR_RADIUS = 1000; // …plus up to NEAR_LIMIT of those matches within 1 km, so the closest ones aren't cut
+const NEAR_LIMIT = 40;
+const FAMILY_LIMIT = 20; // looser "same family" matches (e.g. any Asian place for pho), near + full radius
+const BROAD_RADIUS_MAX = 1200; // unfiltered "anything nearby" query only runs this close in…
+const BROAD_LIMIT = 60;
+const BROAD_MIN_REMAINING_MS = 2500; // …and only if there's still this much budget left
+const MIRROR_PENALTY_MS = 60 * 1000; // a mirror that just failed is tried last for a minute
+const CACHE_TTL_MS = 20 * 60 * 1000; // identical Overpass queries are answered from memory
+const CACHE_MAX_ENTRIES = 100;
 const MAX_RESULTS = 5;
 
 // ---------------------------------------------------------------------------
@@ -184,7 +190,12 @@ const norm = (s) => String(s ?? '')
   .toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim();
 const normCuisine = (s) => norm(s).replace(/ /g, '_');
 const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const wordRe = (kw) => new RegExp(`(?:^| )${escRe(norm(kw))}(?:s|es)?(?= |$)`);
+const reCache = new Map();
+const wordRe = (kw) => {
+  let re = reCache.get(kw);
+  if (!re) reCache.set(kw, (re = new RegExp(`(?:^| )${escRe(norm(kw))}(?:s|es)?(?= |$)`)));
+  return re;
+};
 const hasWord = (text, kw) => !!norm(kw) && wordRe(kw).test(text);
 const titleCase = (s) => s.replace(/\b[a-z]/g, (c) => c.toUpperCase());
 const uniq = (arr) => [...new Set(arr.filter(Boolean))];
@@ -233,79 +244,78 @@ function buildTarget({ dish, searchTerm, cuisine }) {
 // ---------------------------------------------------------------------------
 const ovStr = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 const ovWord = (w) => escRe(w).replace(/ /g, '.?'); // "banh mi" also matches "Banh-Mi" / "BanhMi"
+// A small [maxsize] (default 512 MB) and short [timeout] help busy servers admit the query sooner.
+const OV_HEADER = '[out:json][timeout:8][maxsize:33554432];';
+const OV_BASE = '["amenity"~"^(restaurant|fast_food)$"]["name"]';
+const ovAround = (lat, lng, r) => `(around:${Math.round(r)},${lat.toFixed(6)},${lng.toFixed(6)})`;
 
-function buildQuery(target, lat, lng, radius) {
-  const around = `(around:${Math.round(radius)},${lat.toFixed(6)},${lng.toFixed(6)})`;
-  const generalAround = `(around:${Math.round(Math.min(radius, 1500))},${lat.toFixed(6)},${lng.toFixed(6)})`;
-  const base = '["amenity"~"^(restaurant|fast_food)$"]["name"]';
-  const cuisines = uniq([...target.primary, ...target.family]);
-  const nameWords = uniq([
-    ...target.dishWords,
-    ...target.dishWords.flatMap((w) => DISH_MAP.flatMap((e) => e.k.filter((k) => k !== w && norm(k) === w))), // accented variants
-    ...cuisines.flatMap((c) => CUISINE_NAME_WORDS[c] || []),
-  ]);
+/**
+ * Places within the radius whose cuisine tag or name matches the dish. Measured on downtown Toronto: putting the
+ * regex filters in the same statement as `around` makes Overpass scan its global tag index (hit the server's
+ * own timeout after 11 s), while collecting the area's restaurants into .all first and regex-filtering that set
+ * in memory returned in ~2.4 s. Returns null when there's nothing to filter on.
+ */
+function ovFilters(cuisines, names) {
+  const f = [];
+  if (cuisines.length) f.push(`["cuisine"~"${ovStr(`(^|;) *(${cuisines.map(escRe).join('|')}) *(;|$)`)}",i]`);
+  if (names.length) f.push(`["name"~"${ovStr(`(^|[^a-z0-9])(${names.map(ovWord).join('|')})(s|es)?([^a-z0-9]|$)`)}",i]`);
+  return f;
+}
 
-  // Fetch the area's restaurants once into .all (spatial index first), then filter that set in memory —
-  // much cheaper for Overpass than running regex filters against the global tag index.
-  const parts = [];
-  if (cuisines.length) {
-    parts.push(`nw.all["cuisine"~"${ovStr(`(^|;) *(${cuisines.map(escRe).join('|')}) *(;|$)`)}",i];`);
-  }
-  if (nameWords.length) {
-    parts.push(`nw.all["name"~"${ovStr(`(^|[^a-z0-9])(${nameWords.map(ovWord).join('|')})(s|es)?([^a-z0-9]|$)`)}",i];`);
-  }
-  // A small [maxsize] (default is 512 MB) helps busy servers admit the query sooner.
-  let q = `[out:json][timeout:12][maxsize:67108864];\n(\n  node${around}${base};\n  way${around}${base};\n)->.all;\n`;
-  if (parts.length) {
-    q += `(\n  ${parts.join('\n  ')}\n)->.m;\n.m out center tags 200;\n`;
-    // A general sample of the closest places, used to fill the list when few places match.
-    q += `nw.all${generalAround}->.g;\n.g out center tags 100;\n`;
-  } else {
-    q += `.all out center tags 200;\n`;
-  }
+function buildMatchQuery(target, lat, lng, radius) {
+  const accents = (words) => words.flatMap((w) => DISH_MAP.flatMap((e) => e.k.filter((k) => k !== w && norm(k) === w)));
+  // Strong = the dish's own cuisines / dish word in the name. Family = looser relatives, only needed as filler,
+  // kept in a separate, smaller output so they can't crowd strong matches out of the capped list.
+  const strongNames = uniq([...target.dishWords, ...accents(target.dishWords), ...target.primary.flatMap((c) => CUISINE_NAME_WORDS[c] || [])]);
+  const familyNames = uniq(target.family.flatMap((c) => CUISINE_NAME_WORDS[c] || [])).filter((w) => !strongNames.includes(w));
+  const strong = ovFilters(target.primary, strongNames);
+  const family = ovFilters(target.family, familyNames);
+  if (!strong.length && !family.length) return null;
+
+  const around = ovAround(lat, lng, radius);
+  const nearAround = ovAround(lat, lng, NEAR_RADIUS);
+  // Overpass outputs in OSM-id order, not by distance, so a capped list could skip the closest matches in a dense
+  // downtown: for each set, emit its matches within NEAR_RADIUS first (own cap), then the capped full-radius list.
+  const emit = (set, nearCap, cap) =>
+    `${radius > NEAR_RADIUS ? `nw.${set}${nearAround}->.${set}n;\n.${set}n out center tags ${nearCap};\n` : ''}.${set} out center tags ${cap};\n`;
+  let q = `${OV_HEADER}\n(\n  node${around}${OV_BASE};\n  way${around}${OV_BASE};\n)->.all;\n`;
+  if (strong.length) q += `(\n  ${strong.map((f) => `nw.all${f};`).join('\n  ')}\n)->.s;\n${emit('s', NEAR_LIMIT, MATCH_LIMIT)}`;
+  if (family.length) q += `(\n  ${family.map((f) => `nw.all${f};`).join('\n  ')}\n)->.f;\n${emit('f', FAMILY_LIMIT, FAMILY_LIMIT)}`;
   return q;
 }
 
-function buildAreaQuery(lat, lng, radius) {
-  const around = `(around:${Math.round(radius)},${lat.toFixed(6)},${lng.toFixed(6)})`;
-  const base = '["amenity"~"^(restaurant|fast_food)$"]["name"]';
-  return `[out:json][timeout:12][maxsize:67108864];\n(\n  node${around}${base};\n  way${around}${base};\n);\nout center tags 6000;\n`;
+/** Any named restaurant close by — only used to fill the list when fewer than 3 places match. */
+function buildBroadQuery(lat, lng, radius) {
+  const around = ovAround(lat, lng, Math.min(radius, BROAD_RADIUS_MAX));
+  return `${OV_HEADER}\n(\n  node${around}${OV_BASE};\n  way${around}${OV_BASE};\n);\nout center tags ${BROAD_LIMIT};\n`;
 }
 
-// --- area cache (raw OSM elements; open-now etc. are evaluated per request) ---
-const areaCache = new Map(); // key -> { lat, lng, radius, at, promise }
-
-const withAbort = (promise, signal) => {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('Aborted'));
-  return new Promise((resolve, reject) => {
-    const onAbort = () => reject(signal.reason ?? new Error('Aborted'));
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
-      (e) => { signal.removeEventListener('abort', onAbort); reject(e); },
-    );
-  });
-};
-
-async function fetchElements(target, lat, lng, radius, signal) {
-  if (radius > AREA_MAX_RADIUS) {
-    // Too big to download everything: ask Overpass for matching places plus a nearby sample instead.
-    return (await overpass(buildQuery(target, lat, lng, radius), signal)).elements;
-  }
+// --- mirror health + response cache ---
+const mirrorHealth = new Map(); // url -> { okAt, failAt }
+function orderedEndpoints() {
   const now = Date.now();
-  for (const [key, e] of areaCache) if (now - e.at > CACHE_TTL_MS) areaCache.delete(key);
-  for (const e of areaCache.values()) {
-    if (haversine(e.lat, e.lng, lat, lng) + radius <= e.radius) return withAbort(e.promise, signal);
-  }
-  const fetchRadius = Math.min(AREA_MAX_RADIUS, radius + AREA_HEADROOM_M);
-  const key = `${lat.toFixed(4)},${lng.toFixed(4)},${fetchRadius}`;
-  // Shared by concurrent callers, so one caller aborting doesn't cancel it for the others (it still has its 15s cap).
-  const promise = overpass(buildAreaQuery(lat, lng, fetchRadius)).then((json) => json.elements);
-  areaCache.set(key, { lat, lng, radius: fetchRadius, at: now, promise });
-  promise.catch(() => areaCache.delete(key)); // never cache failures
-  while (areaCache.size > CACHE_MAX_ENTRIES) areaCache.delete(areaCache.keys().next().value);
-  return withAbort(promise, signal);
+  const rank = (url) => {
+    const h = mirrorHealth.get(url) || {};
+    const penalized = h.failAt && now - h.failAt < MIRROR_PENALTY_MS && !(h.okAt > h.failAt);
+    return penalized ? 1 : 0;
+  };
+  return ENDPOINTS
+    .map((url, i) => ({ url, i, r: rank(url), ok: mirrorHealth.get(url)?.okAt || 0 }))
+    .sort((a, b) => a.r - b.r || b.ok - a.ok || a.i - b.i)
+    .map((x) => x.url);
+}
+const markMirror = (url, ok) => mirrorHealth.set(url, { ...mirrorHealth.get(url), [ok ? 'okAt' : 'failAt']: Date.now() });
+
+const responseCache = new Map(); // query -> { at, json }
+function cacheGet(query) {
+  const hit = responseCache.get(query);
+  if (!hit) return null;
+  if (Date.now() - hit.at > CACHE_TTL_MS) { responseCache.delete(query); return null; }
+  return hit.json;
+}
+function cacheSet(query, json) {
+  responseCache.set(query, { at: Date.now(), json });
+  while (responseCache.size > CACHE_MAX_ENTRIES) responseCache.delete(responseCache.keys().next().value);
 }
 
 async function queryEndpoint(url, query, signal) {
@@ -329,67 +339,66 @@ async function queryEndpoint(url, query, signal) {
 }
 
 /**
- * Public Overpass servers are often overloaded (502 "at capacity", or a silent queue). Strategy: ask the main
- * server first; if it fails, or hasn't answered after HEDGE_DELAY_MS, also ask the next mirror, and so on.
- * The first good answer wins and the other in-flight requests are aborted. At most one new request every
- * couple of seconds, all inside one 15s budget, plus the caller's AbortSignal.
+ * Run one Overpass query: race PARALLEL_MIRRORS mirrors at once (healthiest first); when one fails, start the next
+ * unused mirror; first good answer wins and the rest are aborted. Bounded by `deadline` and the caller's `signal`.
  */
-async function overpass(query, signal) {
-  if (signal?.aborted) throw signal.reason ?? new Error('Aborted');
-  const deadline = AbortSignal.timeout(TOTAL_TIMEOUT_MS);
+function overpass(query, signal, deadline) {
+  const cached = cacheGet(query);
+  if (cached) return Promise.resolve(cached);
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('Aborted'));
+  if (deadline.aborted) return Promise.reject(new Error('OpenStreetMap (Overpass) lookup failed: 10s budget used up'));
+
   const done = new AbortController(); // aborts the losers once we have an answer
-  const overall = AbortSignal.any([deadline, done.signal, ...(signal ? [signal] : [])]);
+  const sig = AbortSignal.any([deadline, done.signal, ...(signal ? [signal] : [])]);
+  const order = orderedEndpoints();
   const errors = [];
 
   return new Promise((resolve, reject) => {
     let next = 0;
     let inFlight = 0;
     let settled = false;
-    let timer = null;
 
+    let hedgeTimer = null;
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      overall.removeEventListener('abort', onAbort);
+      clearTimeout(hedgeTimer);
       done.abort();
       fn(value);
     };
     const fail = () => {
       if (signal?.aborted) return finish(reject, signal.reason ?? new Error('Aborted'));
-      if (deadline.aborted && !errors.some((e) => e.startsWith('timeout'))) errors.push('overall 15s timeout');
-      finish(reject, new Error(`OpenStreetMap (Overpass) lookup failed: ${errors.join('; ') || 'no response'}`));
+      const untried = order.slice(next).map((u) => new URL(u).host);
+      const why = [...errors, ...(untried.length ? [`not tried: ${untried.join(', ')}`] : [])];
+      if (deadline.aborted) why.push('10s budget used up');
+      finish(reject, new Error(`OpenStreetMap (Overpass) lookup failed: ${why.join('; ')}`));
     };
-    const onAbort = () => {
-      if (settled) return;
-      for (let i = next; i < ENDPOINTS.length; i++) errors.push(`timeout from ${new URL(ENDPOINTS[i]).host} (not tried)`);
-      next = ENDPOINTS.length;
-      if (inFlight === 0) fail();
-    };
-    overall.addEventListener('abort', onAbort, { once: true });
-
     const launch = () => {
-      clearTimeout(timer);
-      if (settled || overall.aborted || next >= ENDPOINTS.length) return;
-      const url = ENDPOINTS[next++];
+      if (settled || sig.aborted || next >= order.length) return false;
+      const url = order[next++];
+      const host = new URL(url).host;
       inFlight++;
-      queryEndpoint(url, query, overall).then(
+      queryEndpoint(url, query, sig).then(
         (json) => {
-          if (process.env.OSM_DEBUG) console.error(`[osm] answered by ${new URL(url).host}${errors.length ? ` after: ${errors.join('; ')}` : ''}`);
+          markMirror(url, true);
+          if (process.env.OSM_DEBUG) console.error(`[osm] answered by ${host}${errors.length ? ` (after: ${errors.join('; ')})` : ''}`);
+          cacheSet(query, json);
           finish(resolve, json);
         },
         (err) => {
           inFlight--;
           if (settled) return;
-          const host = new URL(url).host;
-          errors.push(err?.name === 'TimeoutError' || err?.name === 'AbortError' ? `timeout from ${host}` : (err?.message || String(err)));
-          if (next < ENDPOINTS.length && !overall.aborted) launch(); // failed fast: try the next one right away
-          else if (inFlight === 0) fail();
+          const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError' || deadline.aborted;
+          if (!signal?.aborted) markMirror(url, false);
+          errors.push(timedOut ? `timeout from ${host}` : (err?.message || String(err)));
+          if (!launch() && inFlight === 0) fail();
         },
       );
-      if (next < ENDPOINTS.length) timer = setTimeout(launch, HEDGE_DELAY_MS);
+      return true;
     };
-    launch();
+    for (let i = 0; i < PARALLEL_MIRRORS; i++) launch();
+    // Busy mirrors often hang silently instead of failing; if nobody has answered in a while, add one more.
+    hedgeTimer = setTimeout(launch, HEDGE_AFTER_MS);
   });
 }
 
@@ -513,7 +522,7 @@ export function evaluateOpeningHours(oh, now = new Date()) {
 const fmtKm = (m) => `${Math.max(0.1, Math.round(m / 100) / 10).toFixed(1)} km`;
 
 function scorePlace(place, target) {
-  const name = norm(place.name);
+  const name = place.normName;
   const tagged = (place.tags.cuisine || '').split(';').map(normCuisine).filter(Boolean);
   const fromName = Object.entries(CUISINE_NAME_WORDS).filter(([, words]) => words.some((w) => hasWord(name, w))).map(([c]) => c);
   const inferred = uniq([...tagged, ...fromName]);
@@ -537,7 +546,12 @@ function scorePlace(place, target) {
   // Prefer a nationality-style label over a dish-type one when we have both ("Vietnamese" over "noodle").
   const label = pickFrom.find((c) => !DISH_TYPE_CUISINES.has(c)) || pickFrom[0]
     || (tier === 3 ? target.primary.find((c) => !DISH_TYPE_CUISINES.has(c)) || target.primary[0] : null);
-  return { tier, dishWord, label: label || null };
+
+  // Within the cuisine tier, a match on the dish's first cuisine (burger) beats a secondary one (american):
+  // secondary matches are ranked as if 1.5x farther away.
+  const bestPrimary = Math.min(...inferred.map((c) => target.primary.indexOf(c)).filter((i) => i >= 0), Infinity);
+  const rankDistance = place.distanceMeters * (tier === 2 && bestPrimary > 0 ? 1.5 : 1);
+  return { tier, dishWord, label: label || null, rankDistance };
 }
 
 function whyFor(r, target, { firstOfTier2 }) {
@@ -562,23 +576,9 @@ function whyFor(r, target, { firstOfTier2 }) {
 // ---------------------------------------------------------------------------
 // Main export
 // ---------------------------------------------------------------------------
-/**
- * Real nearby restaurants for a dish, from OpenStreetMap via Overpass. No API key.
- * @param {{dish?: string, searchTerm?: string, cuisine?: string, lat: number, lng: number,
- *          radiusMeters?: number, budget?: 1|2|3|4, openNow?: boolean, signal?: AbortSignal}} opts
- * @returns {Promise<Array<{name: string, rating: null, reviews: null, priceLevel: 1|2|3|4|null, address: string,
- *          distanceMeters: number, mapsUrl: string, openNow: boolean|null, why: string}>>} up to 5, best first
- */
-export async function osmRestaurants({ dish, searchTerm, cuisine, lat, lng, radiusMeters = 3000, budget, openNow = false, signal } = {}) {
-  lat = Number(lat);
-  lng = Number(lng);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) throw new Error('osmRestaurants: lat/lng required');
-  const radius = Math.min(Math.max(Number(radiusMeters) || 3000, 100), 50000);
-  const target = buildTarget({ dish, searchTerm, cuisine });
-
-  const elements = await fetchElements(target, lat, lng, radius, signal);
+/** OSM elements -> filtered candidates sorted by relevance tier, then distance. */
+function rankElements(elements, { lat, lng, radius, target, budget, openNow }) {
   const now = new Date();
-
   const seen = new Set();
   const places = [];
   for (const el of elements) {
@@ -592,36 +592,74 @@ export async function osmRestaurants({ dish, searchTerm, cuisine, lat, lng, radi
     if (tags.disused === 'yes' || tags['disused:amenity'] || tags.opening_hours === 'closed') continue;
     const distanceMeters = Math.round(haversine(lat, lng, plat, plng));
     if (distanceMeters > radius * 1.05) continue;
-    places.push({ name: tags.name.trim(), tags, lat: plat, lng: plng, distanceMeters });
+    places.push({ name: tags.name.trim(), normName: norm(tags.name), tags, lat: plat, lng: plng, distanceMeters });
   }
 
   // The same restaurant is sometimes mapped twice (node + building way): keep the closer one.
   places.sort((a, b) => a.distanceMeters - b.distanceMeters);
   const unique = [];
+  const byName = new Map();
   for (const p of places) {
-    const n = norm(p.name);
-    if (unique.some((u) => norm(u.name) === n && haversine(u.lat, u.lng, p.lat, p.lng) < 80)) continue;
+    const same = byName.get(p.normName) || [];
+    if (same.some((u) => haversine(u.lat, u.lng, p.lat, p.lng) < 80)) continue;
+    same.push(p);
+    byName.set(p.normName, same);
     unique.push(p);
   }
 
   const budgetCap = Number.isInteger(budget) && budget >= 1 && budget <= 4 ? budget : 4;
-  const candidates = unique
-    .map((p) => {
-      const priceLevel = priceLevelOf(p.tags);
-      const open = evaluateOpeningHours(p.tags.opening_hours, now);
-      return { ...p, priceLevel, openNow: open, ...scorePlace(p, target) };
-    })
+  return unique
+    .map((p) => ({ ...p, priceLevel: priceLevelOf(p.tags), openNow: evaluateOpeningHours(p.tags.opening_hours, now), ...scorePlace(p, target) }))
     .filter((p) => p.priceLevel == null || p.priceLevel <= budgetCap)
     .filter((p) => !openNow || p.openNow !== false)
-    .sort((a, b) => b.tier - a.tier || a.distanceMeters - b.distanceMeters);
+    .sort((a, b) => b.tier - a.tier || a.rankDistance - b.rankDistance);
+}
+
+/**
+ * Real nearby restaurants for a dish, from OpenStreetMap via Overpass. No API key. Hard 10 s budget.
+ * @param {{dish?: string, searchTerm?: string, cuisine?: string, lat: number, lng: number,
+ *          radiusMeters?: number, budget?: 1|2|3|4, openNow?: boolean, signal?: AbortSignal}} opts
+ * @returns {Promise<Array<{name: string, rating: null, reviews: null, priceLevel: 1|2|3|4|null, address: string,
+ *          distanceMeters: number, mapsUrl: string, openNow: boolean|null, why: string}>>} up to 5, best first
+ */
+export async function osmRestaurants({ dish, searchTerm, cuisine, lat, lng, radiusMeters = 3000, budget, openNow = false, signal } = {}) {
+  lat = Number(lat);
+  lng = Number(lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) throw new Error('osmRestaurants: lat/lng required');
+  const radius = Math.min(Math.max(Number(radiusMeters) || 3000, 100), 50000);
+  const target = buildTarget({ dish, searchTerm, cuisine });
+  const ctx = { lat, lng, radius, target, budget, openNow };
+
+  const startedAt = Date.now();
+  const deadline = AbortSignal.timeout(TOTAL_BUDGET_MS);
+  const elements = [];
+
+  // 1) Places whose cuisine tag or name matches (cheap: filtered server-side, capped at 60).
+  const matchQuery = buildMatchQuery(target, lat, lng, radius);
+  if (matchQuery) elements.push(...(await overpass(matchQuery, signal, deadline)).elements);
+  let candidates = rankElements(elements, ctx);
+
+  // 2) Fewer than 3 matches: also fetch whatever is close by (≤1.2 km), if there's budget left.
+  if (candidates.filter((p) => p.tier >= 1).length < 3 && TOTAL_BUDGET_MS - (Date.now() - startedAt) >= BROAD_MIN_REMAINING_MS) {
+    try {
+      elements.push(...(await overpass(buildBroadQuery(lat, lng, radius), signal, deadline)).elements);
+      candidates = rankElements(elements, ctx);
+    } catch (err) {
+      if (signal?.aborted || !candidates.length) throw err; // nothing to show at all -> let the caller fall back
+    }
+  }
 
   const matched = candidates.filter((p) => p.tier >= 1);
   const pool = matched.length >= 3 ? matched : candidates;
-  const top = pool.slice(0, MAX_RESULTS);
+  // One branch per chain (the nearest), unless that would leave us short.
+  const seenNames = new Set();
+  const varied = pool.filter((p) => !seenNames.has(p.normName) && seenNames.add(p.normName));
+  const top = [...varied, ...pool.filter((p) => !varied.includes(p))].slice(0, MAX_RESULTS);
 
   let tier2Seen = false;
+  const closestTier2 = Math.min(...top.filter((p) => p.tier === 2).map((p) => p.distanceMeters));
   return top.map((p) => {
-    const firstOfTier2 = p.tier === 2 && !tier2Seen;
+    const firstOfTier2 = p.tier === 2 && !tier2Seen && p.distanceMeters <= closestTier2; // only say "Closest" if true
     if (p.tier === 2) tier2Seen = true;
     const address = addressOf(p.tags, p.lat, p.lng);
     const query = address.startsWith('Near ') ? `${p.name} ${p.lat.toFixed(6)},${p.lng.toFixed(6)}` : `${p.name} ${address}`;
@@ -641,5 +679,8 @@ export async function osmRestaurants({ dish, searchTerm, cuisine, lat, lng, radi
 
 export default osmRestaurants;
 
-// Test hook: the Overpass QL that would be sent for a request.
-export const __buildQueryForTest = (opts, lat, lng, radius) => buildQuery(buildTarget(opts), lat, lng, radius);
+// Test hooks.
+export const __buildQueriesForTest = (opts, lat, lng, radius) => ({
+  match: buildMatchQuery(buildTarget(opts), lat, lng, radius),
+  broad: buildBroadQuery(lat, lng, radius),
+});

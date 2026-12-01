@@ -29,8 +29,8 @@ export async function callClaude({ system, user, schema, webSearch = false, sign
     max_tokens: 16000,
     system,
     messages: [{ role: 'user', content: user }],
-    // Quick picks don't need deep thought; web research gets a bit more.
-    output_config: { effort: webSearch ? 'medium' : 'low' },
+    // Low effort keeps it fast: a live demo can't wait 30 seconds.
+    output_config: { effort: 'low' },
   };
   // If a request is declined by a safety classifier, the API reruns it on a fallback model.
   // (Haiku has no server-side fallback, so only Sonnet/Opus get it.)
@@ -41,7 +41,7 @@ export async function callClaude({ system, user, schema, webSearch = false, sign
 
   if (webSearch) {
     // Web search answers carry citations, so ask for JSON in the prompt and parse it out.
-    params.tools = [{ type: 'web_search_20260209', name: 'web_search', max_uses: 3 }];
+    params.tools = [{ type: 'web_search_20260209', name: 'web_search', max_uses: 2 }];
     params.messages[0].content = `${user}\n\nReply with ONLY a JSON object (no prose, no code fences) matching this JSON Schema:\n${JSON.stringify(schema)}`;
   } else {
     params.output_config.format = { type: 'json_schema', schema };
