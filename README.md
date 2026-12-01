@@ -35,7 +35,7 @@ never breaks on stage.
 | `XAI_API_KEY` | Grok picks the meal, writes recipes, and web-searches for recipes and restaurants |
 | `XAI_MODEL` | Defaults to `grok-4.7` |
 | `ANTHROPIC_API_KEY` | Used when there's no Grok key: Claude does the same jobs (pick, recipes, web search) |
-| `CLAUDE_MODEL` | Defaults to `claude-opus-5-5` |
+| `CLAUDE_MODEL` / `CLAUDE_WEB_MODEL` | Default `claude-haiku-5-5` for picks and recipes, `claude-sonnet-5-5` for web search |
 | `GOOGLE_PLACES_API_KEY` | Real nearby restaurants with ratings and price levels (Places API, New) |
 
 ## How it works

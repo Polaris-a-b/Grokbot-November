@@ -141,7 +141,7 @@ const CUISINE_NAME_WORDS = {
   korean: ['korean', 'seoul'],
   chinese: ['chinese', 'szechuan', 'sichuan', 'hunan', 'canton', 'dim sum', 'dumpling'],
   dumpling: ['dumpling', 'dim sum'],
-  indian: ['indian', 'tandoor', 'tandoori', 'masala', 'curry', 'biryani', 'punjab', 'punjabi', 'bombay', 'mumbai', 'delhi', 'himalayan'],
+  indian: ['indian', 'tandoor', 'tandoori', 'masala', 'biryani', 'punjab', 'punjabi', 'bombay', 'mumbai', 'delhi', 'himalayan'],
   mexican: ['mexican', 'taqueria', 'cantina', 'taco', 'burrito', 'mexicana', 'mexico'],
   italian: ['italian', 'trattoria', 'osteria', 'ristorante', 'pasta', 'pizzeria'],
   pizza: ['pizza', 'pizzeria'],
@@ -248,7 +248,8 @@ function buildQuery(target, lat, lng, radius) {
   if (nameWords.length) {
     parts.push(`nw.all["name"~"${ovStr(`(^|[^a-z0-9])(${nameWords.map(ovWord).join('|')})(s|es)?([^a-z0-9]|$)`)}",i];`);
   }
-  let q = `[out:json][timeout:12];\n(\n  node${around}${base};\n  way${around}${base};\n)->.all;\n`;
+  // A small [maxsize] (default is 512 MB) helps busy servers admit the query sooner.
+  let q = `[out:json][timeout:12][maxsize:67108864];\n(\n  node${around}${base};\n  way${around}${base};\n)->.all;\n`;
   if (parts.length) {
     q += `(\n  ${parts.join('\n  ')}\n)->.m;\n.m out center tags 200;\n`;
     // A general sample of the closest places, used to fill the list when few places match.
@@ -373,7 +374,8 @@ function priceLevelOf(tags) {
 }
 
 function addressOf(tags, lat, lng) {
-  const street = [tags['addr:housenumber'], tags['addr:street']].filter(Boolean).join(' ');
+  const number = tags['addr:housenumber']?.split(/[;,]/)[0].trim(); // "431;435" -> "431"
+  const street = [number, tags['addr:street']].filter(Boolean).join(' ');
   if (street) return [street, tags['addr:city']].filter(Boolean).join(', ');
   if (tags['addr:full']) return tags['addr:full'];
   return `Near ${lat.toFixed(4)}, ${lng.toFixed(4)}`;
@@ -478,7 +480,12 @@ function scorePlace(place, target) {
   else if (familyHit) tier = 1;
 
   // Pick the most useful cuisine word to describe the place.
-  const pickFrom = [...tagged.filter((c) => target.primary.includes(c) || target.family.includes(c)), ...tagged, primaryHit, familyHit, ...fromName].filter(Boolean);
+  // The place's own cuisine tag wins over anything guessed from its name.
+  const pickFrom = [
+    ...tagged.filter((c) => target.primary.includes(c)),
+    ...tagged.filter((c) => target.family.includes(c)),
+    primaryHit, familyHit, ...tagged, ...fromName,
+  ].filter(Boolean);
   // Prefer a nationality-style label over a dish-type one when we have both ("Vietnamese" over "noodle").
   const label = pickFrom.find((c) => !DISH_TYPE_CUISINES.has(c)) || pickFrom[0]
     || (tier === 3 ? target.primary.find((c) => !DISH_TYPE_CUISINES.has(c)) || target.primary[0] : null);

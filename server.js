@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXTRA_DISHES } from './demo-dishes.js';
-import { callClaude, hasClaude, CLAUDE_MODEL } from './claude.js';
+import { callClaude, hasClaude, CLAUDE_MODEL, CLAUDE_WEB_MODEL } from './claude.js';
 
 // ---------------------------------------------------------------------------
 // Config
@@ -789,7 +789,7 @@ async function checkGrokHealth() {
 const routes = {
   'GET /api/status': async () => ({
     grok: Boolean(XAI_API_KEY) && grokHealth.ok !== false, places: Boolean(GOOGLE_PLACES_API_KEY),
-    model: AI === 'claude' ? CLAUDE_MODEL : XAI_MODEL, grokError: grokHealth.error,
+    model: AI === 'claude' ? `${CLAUDE_MODEL} + ${CLAUDE_WEB_MODEL} (web)` : XAI_MODEL, grokError: grokHealth.error,
     ai: AI === 'grok' ? (grokHealth.ok !== false ? 'grok' : null) : AI,
   }),
 
@@ -909,6 +909,6 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`🍽️  Grokbot listening on http://localhost:${PORT}`);
-  console.log(`   AI: ${AI === 'grok' ? `Grok (${XAI_MODEL})` : AI === 'claude' ? `Claude (${CLAUDE_MODEL})` : 'off (demo mode)'} · Google Places: ${GOOGLE_PLACES_API_KEY ? 'on' : 'off'}`);
+  console.log(`   AI: ${AI === 'grok' ? `Grok (${XAI_MODEL})` : AI === 'claude' ? `Claude (${CLAUDE_MODEL}, web: ${CLAUDE_WEB_MODEL})` : 'off (demo mode)'} · Google Places: ${GOOGLE_PLACES_API_KEY ? 'on' : 'off'}`);
 });
 checkGrokHealth().catch(() => {});

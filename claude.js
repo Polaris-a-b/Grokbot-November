@@ -4,8 +4,12 @@
 
 import Anthropic from '@anthropic-ai/sdk';
 
-export const CLAUDE_MODEL = process.env.CLAUDE_MODEL?.trim() || 'claude-opus-5-5';
-const client = process.env.ANTHROPIC_API_KEY?.trim() ? new Anthropic({ maxRetries: 1 }) : null;
+// Haiku for quick picks and written recipes (fast, cheap); Sonnet when searching the web
+// (the current web search tool supports Sonnet 5.5, not Haiku).
+export const CLAUDE_MODEL = process.env.CLAUDE_MODEL?.trim() || 'claude-haiku-5-5';
+export const CLAUDE_WEB_MODEL = process.env.CLAUDE_WEB_MODEL?.trim() || 'claude-sonnet-5-5';
+const apiKey = process.env.ANTHROPIC_API_KEY?.trim();
+const client = apiKey ? new Anthropic({ apiKey, maxRetries: 1 }) : null; // trimmed: stray spaces in .env break auth
 export const hasClaude = Boolean(client);
 
 const jsonFromText = (text) => {
@@ -19,17 +23,21 @@ const jsonFromText = (text) => {
 export async function callClaude({ system, user, schema, webSearch = false, signal, timeoutMs = 30_000 }) {
   if (!client) throw new Error('ANTHROPIC_API_KEY not set');
 
+  const model = webSearch ? CLAUDE_WEB_MODEL : CLAUDE_MODEL;
   const params = {
-    model: CLAUDE_MODEL,
+    model,
     max_tokens: 16000,
     system,
     messages: [{ role: 'user', content: user }],
     // Quick picks don't need deep thought; web research gets a bit more.
     output_config: { effort: webSearch ? 'medium' : 'low' },
-    // If a request is declined by a safety classifier, the API reruns it on a fallback model.
-    betas: ['server-side-fallback-2026-07-01'],
-    fallbacks: 'default',
   };
+  // If a request is declined by a safety classifier, the API reruns it on a fallback model.
+  // (Haiku has no server-side fallback, so only Sonnet/Opus get it.)
+  if (!model.startsWith('claude-haiku')) {
+    params.betas = ['server-side-fallback-2026-07-01'];
+    params.fallbacks = 'default';
+  }
 
   if (webSearch) {
     // Web search answers carry citations, so ask for JSON in the prompt and parse it out.
