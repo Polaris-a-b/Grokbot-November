@@ -8,13 +8,16 @@
 // Throws on network / HTTP / Overpass errors so the caller can fall back to demo data.
 // Zero dependencies; uses global fetch / AbortSignal (Node 20+).
 
+// Main server first, then public mirrors (all listed on wiki.openstreetmap.org/wiki/Overpass_API).
 const ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
   'https://overpass.kumi.systems/api/interpreter',
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
 ];
 const USER_AGENT = 'Grokbot-hackathon-demo/1.0 (OpenStreetMap restaurant lookup)';
 const TOTAL_TIMEOUT_MS = 15000;
-const FIRST_ATTEMPT_MS = 10000; // leave the mirror some time if the main server stalls
+const HEDGE_DELAY_MS = 3000; // if a server hasn't answered by then, also ask the next mirror
 const MAX_RESULTS = 5;
 
 // ---------------------------------------------------------------------------
@@ -236,56 +239,109 @@ function buildQuery(target, lat, lng, radius) {
     ...cuisines.flatMap((c) => CUISINE_NAME_WORDS[c] || []),
   ]);
 
+  // Fetch the area's restaurants once into .all (spatial index first), then filter that set in memory —
+  // much cheaper for Overpass than running regex filters against the global tag index.
   const parts = [];
   if (cuisines.length) {
-    const re = ovStr(`(^|;) *(${cuisines.map(escRe).join('|')}) *(;|$)`);
-    parts.push(`node${base}["cuisine"~"${re}",i]${around};`, `way${base}["cuisine"~"${re}",i]${around};`);
+    parts.push(`nw.all["cuisine"~"${ovStr(`(^|;) *(${cuisines.map(escRe).join('|')}) *(;|$)`)}",i];`);
   }
   if (nameWords.length) {
-    const re = ovStr(`(^|[^a-z0-9])(${nameWords.map(ovWord).join('|')})(s|es)?([^a-z0-9]|$)`);
-    parts.push(`node${base}["name"~"${re}",i]${around};`, `way${base}["name"~"${re}",i]${around};`);
+    parts.push(`nw.all["name"~"${ovStr(`(^|[^a-z0-9])(${nameWords.map(ovWord).join('|')})(s|es)?([^a-z0-9]|$)`)}",i];`);
   }
-  let q = '[out:json][timeout:12];\n';
-  if (parts.length) q += `(\n  ${parts.join('\n  ')}\n)->.m;\n.m out center tags 200;\n`;
-  // A general sample of nearby places, used to fill the list when few places match.
-  q += `(\n  node${base}${parts.length ? generalAround : around};\n  way${base}${parts.length ? generalAround : around};\n)->.g;\n.g out center tags ${parts.length ? 100 : 200};\n`;
+  let q = `[out:json][timeout:12];\n(\n  node${around}${base};\n  way${around}${base};\n)->.all;\n`;
+  if (parts.length) {
+    q += `(\n  ${parts.join('\n  ')}\n)->.m;\n.m out center tags 200;\n`;
+    // A general sample of the closest places, used to fill the list when few places match.
+    q += `nw.all${generalAround}->.g;\n.g out center tags 100;\n`;
+  } else {
+    q += `.all out center tags 200;\n`;
+  }
   return q;
 }
 
+async function queryEndpoint(url, query, signal) {
+  const host = new URL(url).host;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'User-Agent': USER_AGENT,
+      Accept: 'application/json',
+    },
+    body: `data=${encodeURIComponent(query)}`,
+    signal,
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status} from ${host}`);
+  let json;
+  try { json = await res.json(); } catch { throw new Error(`non-JSON response from ${host}`); }
+  if (!json || !Array.isArray(json.elements)) throw new Error(`unexpected response from ${host}`);
+  if (json.remark && /runtime error|timed out|out of memory/i.test(json.remark)) throw new Error(`${host}: ${json.remark.slice(0, 160)}`);
+  return json;
+}
+
+/**
+ * Public Overpass servers are often overloaded (502 "at capacity", or a silent queue). Strategy: ask the main
+ * server first; if it fails, or hasn't answered after HEDGE_DELAY_MS, also ask the next mirror, and so on.
+ * The first good answer wins and the other in-flight requests are aborted. At most one new request every
+ * couple of seconds, all inside one 15s budget, plus the caller's AbortSignal.
+ */
 async function overpass(query, signal) {
+  if (signal?.aborted) throw signal.reason ?? new Error('Aborted');
   const deadline = AbortSignal.timeout(TOTAL_TIMEOUT_MS);
-  const overall = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const done = new AbortController(); // aborts the losers once we have an answer
+  const overall = AbortSignal.any([deadline, done.signal, ...(signal ? [signal] : [])]);
   const errors = [];
-  for (let i = 0; i < ENDPOINTS.length; i++) {
-    if (signal?.aborted) throw signal.reason ?? new Error('Aborted');
-    if (deadline.aborted) break;
-    const url = ENDPOINTS[i];
-    const host = new URL(url).host;
-    const attemptSignal = i < ENDPOINTS.length - 1 ? AbortSignal.any([overall, AbortSignal.timeout(FIRST_ATTEMPT_MS)]) : overall;
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'User-Agent': USER_AGENT,
-          Accept: 'application/json',
+
+  return new Promise((resolve, reject) => {
+    let next = 0;
+    let inFlight = 0;
+    let settled = false;
+    let timer = null;
+
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      overall.removeEventListener('abort', onAbort);
+      done.abort();
+      fn(value);
+    };
+    const fail = () => {
+      if (signal?.aborted) return finish(reject, signal.reason ?? new Error('Aborted'));
+      if (deadline.aborted && !errors.some((e) => e.startsWith('timeout'))) errors.push('overall 15s timeout');
+      finish(reject, new Error(`OpenStreetMap (Overpass) lookup failed: ${errors.join('; ') || 'no response'}`));
+    };
+    const onAbort = () => {
+      if (settled) return;
+      for (let i = next; i < ENDPOINTS.length; i++) errors.push(`timeout from ${new URL(ENDPOINTS[i]).host} (not tried)`);
+      next = ENDPOINTS.length;
+      if (inFlight === 0) fail();
+    };
+    overall.addEventListener('abort', onAbort, { once: true });
+
+    const launch = () => {
+      clearTimeout(timer);
+      if (settled || overall.aborted || next >= ENDPOINTS.length) return;
+      const url = ENDPOINTS[next++];
+      inFlight++;
+      queryEndpoint(url, query, overall).then(
+        (json) => {
+          if (process.env.OSM_DEBUG) console.error(`[osm] answered by ${new URL(url).host}${errors.length ? ` after: ${errors.join('; ')}` : ''}`);
+          finish(resolve, json);
         },
-        body: `data=${encodeURIComponent(query)}`,
-        signal: attemptSignal,
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status} from ${host}`);
-      let json;
-      try { json = await res.json(); } catch { throw new Error(`non-JSON response from ${host}`); }
-      if (!json || !Array.isArray(json.elements)) throw new Error(`unexpected response from ${host}`);
-      if (json.remark && /runtime error|timed out|out of memory/i.test(json.remark)) throw new Error(`${host}: ${json.remark.slice(0, 160)}`);
-      return json;
-    } catch (err) {
-      if (signal?.aborted) throw signal.reason ?? err;
-      errors.push(err?.name === 'TimeoutError' || err?.name === 'AbortError' ? `timeout from ${host}` : (err?.message || String(err)));
-    }
-  }
-  if (deadline.aborted && !errors.some((e) => e.startsWith('timeout'))) errors.push('overall 15s timeout');
-  throw new Error(`OpenStreetMap (Overpass) lookup failed: ${errors.join('; ')}`);
+        (err) => {
+          inFlight--;
+          if (settled) return;
+          const host = new URL(url).host;
+          errors.push(err?.name === 'TimeoutError' || err?.name === 'AbortError' ? `timeout from ${host}` : (err?.message || String(err)));
+          if (next < ENDPOINTS.length && !overall.aborted) launch(); // failed fast: try the next one right away
+          else if (inFlight === 0) fail();
+        },
+      );
+      if (next < ENDPOINTS.length) timer = setTimeout(launch, HEDGE_DELAY_MS);
+    };
+    launch();
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -529,3 +585,6 @@ export async function osmRestaurants({ dish, searchTerm, cuisine, lat, lng, radi
 }
 
 export default osmRestaurants;
+
+// Test hook: the Overpass QL that would be sent for a request.
+export const __buildQueryForTest = (opts, lat, lng, radius) => buildQuery(buildTarget(opts), lat, lng, radius);

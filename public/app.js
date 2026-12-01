@@ -17,7 +17,7 @@
     decide: [
       'Stirring the pot…',
       'Peeking in the fridge…',
-      'Asking Grok what smells good…',
+      'Asking {ai} what smells good…',
       'Tasting for salt…',
       'Remembering what you had this week…',
       'Almost ready, sweetheart…',
@@ -45,6 +45,8 @@
   const SOURCE_LABELS = {
     grok: 'Grok',
     'grok-web': 'Grok (searched the web)',
+    claude: 'Claude',
+    'claude-web': 'Claude (searched the web)',
     themealdb: 'TheMealDB',
     google: 'Google Places',
     demo: 'the demo pantry',
@@ -158,7 +160,8 @@
     const node = tpl.content.firstElementChild.cloneNode(true);
     if (small) node.classList.add('small');
     const line = $('[data-role="line"]', node);
-    const lines = LOADING_LINES[kind] || LOADING_LINES.decide;
+    const lines = (LOADING_LINES[kind] || LOADING_LINES.decide)
+      .map((l) => l.replace('{ai}', aiName() || 'Mama'));
     let i = 0;
     line.textContent = lines[0];
     const iv = setInterval(() => {
@@ -204,10 +207,10 @@
     );
   }
 
-  /** A small note when Grok is up but this particular answer fell back to demo data. */
+  /** A small note when the AI is up but this particular answer fell back to demo data. */
   function fallbackNote(source) {
-    if (str(source).toLowerCase() !== 'demo' || serverStatus.grok !== true) return null;
-    return el('p', { class: 'fallback-note', text: '(Grok was busy — this one\'s from the demo pantry)' });
+    if (str(source).toLowerCase() !== 'demo' || !serverStatus.ai) return null;
+    return el('p', { class: 'fallback-note', text: `(${aiName()} was busy — this one's from the demo pantry)` });
   }
 
   // ---------- weather (only when we already know where you are) ----------
@@ -273,7 +276,8 @@
   };
 
   // ---------- status badge ----------
-  const serverStatus = { grok: null, places: null, model: null, grokError: null };
+  const serverStatus = { ai: null, grok: null, places: null, model: null, grokError: null };
+  const aiName = () => ({ grok: 'Grok', claude: 'Claude' })[serverStatus.ai] || null;
 
   async function loadStatus() {
     const badge = $('#mode-badge');
@@ -281,19 +285,22 @@
     try {
       const s = await api('/api/status', null, { timeout: 8000 });
       serverStatus.grok = s.grok === true;
+      serverStatus.ai = ['grok', 'claude'].includes(s.ai) ? s.ai : null;
       serverStatus.places = s.places === true;
       serverStatus.model = str(s.model) || null;
       serverStatus.grokError = str(s.grokError) || null;
-      if (serverStatus.grok) {
+      if (serverStatus.ai) {
         badge.dataset.mode = 'grok';
-        text.textContent = 'Cooking with Grok';
+        text.textContent = `Cooking with ${aiName()}`;
+        const genLabel = $('label[for="mode-generate"]');
+        if (genLabel) genLabel.textContent = `${aiName()} writes a recipe`;
         if (serverStatus.model) badge.title = `Model: ${serverStatus.model}`;
       } else {
         badge.dataset.mode = 'demo';
         text.textContent = 'Demo kitchen';
         badge.title = serverStatus.grokError
           ? `Grok unavailable: ${serverStatus.grokError}`
-          : 'Running on demo data — no Grok key set';
+          : 'Running on demo data — no AI key set';
       }
     } catch {
       badge.dataset.mode = 'offline';

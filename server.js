@@ -1,10 +1,12 @@
 // Grokbot: decides what you eat, then hands you a recipe or the best nearby restaurant.
-// Zero dependencies. Every endpoint works without API keys (demo mode).
+// One optional dependency (Anthropic SDK, for Claude). Every endpoint works without API keys (demo mode).
 
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { EXTRA_DISHES } from './demo-dishes.js';
+import { callClaude, hasClaude, CLAUDE_MODEL } from './claude.js';
 
 // ---------------------------------------------------------------------------
 // Config
@@ -118,6 +120,8 @@ const DISHES = [
   D('Steak Frites', 'French', '🥩', 'D', 'gf h', 30, 16, 45, 'steak frites', 'grill', 'steaks', 'hearty juicy indulgent', 'beef sirloin steaks=2; russet potatoes=2; butter=2 tbsp; garlic=2 cloves; thyme=2 sprigs; olive oil=2 tbsp; salt and pepper=to taste'),
   // Fits every diet (incl. vegan + low-carb), so a diet-safe pick always exists.
   D('Crispy Tofu Lettuce Wraps', 'Chinese', '🥬', 'LD', 'vg gf h lc', 25, 5, 16, 'lettuce wraps', 'stirfry', 'tofu', 'fresh light healthy crunchy quick savory', 'extra-firm tofu=14 oz; butter lettuce=1 head; shiitake mushrooms=4 oz; water chestnuts=1/2 cup; tamari=3 tbsp; garlic=2 cloves; ginger=1 tbsp; green onions=3; sesame oil=1 tbsp; sriracha=1 tsp'),
+  // 60 more dishes with their own real steps (demo-dishes.js)
+  ...EXTRA_DISHES.map((x) => ({ ...D(x.name, x.cuisine, x.emoji, x.meals, x.tags, x.mins, x.costCook, x.costOut, x.searchTerm, x.style, x.main, x.keywords, x.ingredients), steps: x.steps })),
 ];
 
 const findDish = (name) => {
@@ -284,7 +288,7 @@ function demoRecipe(dishName, input) {
     recipe = {
       title: d.name, servings, timeMinutes: d.mins,
       ingredients: d.ingredients.map((i) => ({ item: i.item, qty: formatQty(i.qty, factor) })),
-      steps: STEPS[d.style](d.main),
+      steps: d.steps || STEPS[d.style](d.main),
     };
     for (const x of input.diet) if (DIET_SWAPS[x] && !d.diets.has(x)) tips.push(`To keep it ${x}, ${DIET_SWAPS[x]}.`);
     const have = pantryMatches(d, input.pantry);
@@ -348,6 +352,12 @@ async function callGrok({ system, user, name, schema, webSearch = false, signal 
   return JSON.parse(text);
 }
 
+// Which AI cooks: Grok if its key is set, else Claude, else demo data only.
+const AI = XAI_API_KEY ? 'grok' : hasClaude ? 'claude' : null;
+const callAI = (opts) => (AI === 'grok'
+  ? callGrok(opts)
+  : callClaude({ ...opts, timeoutMs: opts.webSearch ? WEB_TIMEOUT_MS : TIMEOUT_MS }));
+
 const DECIDE_SCHEMA = S.obj({
   dish: S.obj({ name: S.str, cuisine: S.str, emoji: S.str, why: S.str, searchTerm: S.str, estCostCook: S.num, estCostOut: S.num }),
   alternatives: S.arr(S.obj({ name: S.str, cuisine: S.str, emoji: S.str })),
@@ -365,7 +375,7 @@ const RESTAURANTS_SCHEMA = S.obj({
 });
 
 async function grokDecide(input, signal) {
-  const out = await callGrok({
+  const out = await callAI({
     name: 'meal_decision',
     schema: DECIDE_SCHEMA,
     signal,
@@ -375,8 +385,8 @@ Fields: emoji = one food emoji. why = 1-2 warm, friendly sentences like a mom ex
     user: JSON.stringify(input),
   });
   const d = out?.dish;
-  if (!d?.name || !d?.why) throw new Error('Grok decide: missing dish');
-  if (input.recent.some((r) => sameDish(r, d.name))) throw new Error(`Grok decide repeated a recent dish: ${d.name}`);
+  if (!d?.name || !d?.why) throw new Error('AI decide: missing dish');
+  if (input.recent.some((r) => sameDish(r, d.name))) throw new Error(`AI decide repeated a recent dish: ${d.name}`);
   const alternatives = (Array.isArray(out.alternatives) ? out.alternatives : [])
     .filter((a) => a?.name && !sameDish(a.name, d.name))
     .slice(0, 2).map((a) => ({ name: str(a.name), cuisine: str(a.cuisine), emoji: str(a.emoji, '🍽️') || '🍽️' }));
@@ -393,12 +403,12 @@ Fields: emoji = one food emoji. why = 1-2 warm, friendly sentences like a mom ex
       estCostCook: round2(Math.max(0, Number(d.estCostCook) || 0)), estCostOut: round2(Math.max(0, Number(d.estCostOut) || 0)),
     },
     alternatives,
-    source: 'grok',
+    source: AI,
   };
 }
 
 function normalizeRecipe(r, input, fallbackTitle) {
-  if (!r || !Array.isArray(r.ingredients) || !Array.isArray(r.steps) || !r.steps.length) throw new Error('Grok recipe: malformed');
+  if (!r || !Array.isArray(r.ingredients) || !Array.isArray(r.steps) || !r.steps.length) throw new Error('AI recipe: malformed');
   return {
     title: str(r.title) || fallbackTitle,
     servings: Number.isInteger(r.servings) && r.servings > 0 ? r.servings : input.servings,
@@ -416,11 +426,11 @@ async function grokRecipe(input, { web, signal }) {
   const system = web
     ? 'You find real recipes online. Use web search to find one real, well-reviewed published recipe for the dish that fits the constraints as closely as possible. Report it faithfully: ingredients with quantities, concise numbered-free steps, a couple of helpful tips. sourceUrl MUST be the exact URL of the recipe page you used. image = a direct image URL from that page if you know it, otherwise null.'
     : 'You are Grokbot, a warm home-cooking coach. Write a reliable, tasty recipe for the dish. Use the pantry items wherever sensible, strictly respect the diet, and fit within the time limit. Steps are short imperative sentences without numbering. Tips are practical (substitutions, make-ahead, pantry swaps). sourceUrl and image must be null.';
-  const r = await callGrok({ name: 'recipe', schema: RECIPE_SCHEMA, system, user: constraints, webSearch: web, signal });
+  const r = await callAI({ name: 'recipe', schema: RECIPE_SCHEMA, system, user: constraints, webSearch: web, signal });
   const recipe = normalizeRecipe(r, input, cap(input.dish));
-  if (web && !recipe.sourceUrl) throw new Error('Grok web recipe: no sourceUrl');
+  if (web && !recipe.sourceUrl) throw new Error('AI web recipe: no sourceUrl');
   if (!web) { recipe.sourceUrl = null; recipe.image = null; }
-  return { recipe, source: web ? 'grok-web' : 'grok' };
+  return { recipe, source: web ? `${AI}-web` : AI };
 }
 
 // ---------------------------------------------------------------------------
@@ -598,7 +608,7 @@ async function googleRestaurants(input, signal) {
 }
 
 async function grokRestaurants(input, signal) {
-  const out = await callGrok({
+  const out = await callAI({
     name: 'restaurants',
     signal,
     schema: RESTAURANTS_SCHEMA,
@@ -622,8 +632,8 @@ rating = star rating 0-5 or null; reviews = review count or null; priceLevel = 1
     };
   });
   const restaurants = rankRestaurants(items, input.budget, input.searchTerm);
-  if (!restaurants.length) throw new Error('Grok restaurants: no results');
-  return { restaurants, source: 'grok-web' };
+  if (!restaurants.length) throw new Error('AI restaurants: no results');
+  return { restaurants, source: `${AI}-web` };
 }
 
 const NAME_PARTS = {
@@ -779,19 +789,20 @@ async function checkGrokHealth() {
 const routes = {
   'GET /api/status': async () => ({
     grok: Boolean(XAI_API_KEY) && grokHealth.ok !== false, places: Boolean(GOOGLE_PLACES_API_KEY),
-    model: XAI_MODEL, grokError: grokHealth.error,
+    model: AI === 'claude' ? CLAUDE_MODEL : XAI_MODEL, grokError: grokHealth.error,
+    ai: AI === 'grok' ? (grokHealth.ok !== false ? 'grok' : null) : AI,
   }),
 
   'POST /api/decide': async (body) => {
     const input = parseDecide(body);
-    return withFallback('decide', XAI_API_KEY ? [(signal) => grokDecide(input, signal)] : [], () => demoDecide(input));
+    return withFallback('decide', AI ? [(signal) => grokDecide(input, signal)] : [], () => demoDecide(input));
   },
 
   'POST /api/recipe': async (body) => {
     const input = parseRecipe(body);
     const attempts = input.mode === 'find'
-      ? [(signal) => mealDbRecipe(input, signal), ...(XAI_API_KEY ? [(signal) => grokRecipe(input, { web: true, signal })] : [])]
-      : XAI_API_KEY ? [(signal) => grokRecipe(input, { web: false, signal })] : [];
+      ? [(signal) => mealDbRecipe(input, signal), ...(AI ? [(signal) => grokRecipe(input, { web: true, signal })] : [])]
+      : AI ? [(signal) => grokRecipe(input, { web: false, signal })] : [];
     return withFallback(`recipe:${input.mode}`, attempts, () => demoRecipe(input.dish, input));
   },
 
@@ -799,7 +810,7 @@ const routes = {
     const input = parseRestaurants(body);
     const attempts = [];
     if (GOOGLE_PLACES_API_KEY) attempts.push((signal) => googleRestaurants(input, signal));
-    if (XAI_API_KEY) attempts.push((signal) => grokRestaurants(input, signal));
+    if (AI) attempts.push((signal) => grokRestaurants(input, signal));
     return withFallback('restaurants', attempts, () => demoRestaurants(input));
   },
 };
@@ -898,6 +909,6 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`🍽️  Grokbot listening on http://localhost:${PORT}`);
-  console.log(`   Grok: ${XAI_API_KEY ? `on (${XAI_MODEL})` : 'off (demo mode)'} · Google Places: ${GOOGLE_PLACES_API_KEY ? 'on' : 'off'}`);
+  console.log(`   AI: ${AI === 'grok' ? `Grok (${XAI_MODEL})` : AI === 'claude' ? `Claude (${CLAUDE_MODEL})` : 'off (demo mode)'} · Google Places: ${GOOGLE_PLACES_API_KEY ? 'on' : 'off'}`);
 });
 checkGrokHealth().catch(() => {});

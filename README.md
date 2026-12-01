@@ -19,9 +19,10 @@ dinner on its own and sends you a notification. You never have to ask.
 
 ## Run it
 
-Requires Node 22.9+ (built on Node 26). No dependencies, no build step.
+Requires Node 22.9+ (built on Node 26). One dependency (the Anthropic SDK), no build step.
 
 ```bash
+npm install
 cp .env.example .env   # optional: add keys
 npm start              # → http://localhost:3000
 ```
@@ -33,6 +34,8 @@ never breaks on stage.
 | --- | --- |
 | `XAI_API_KEY` | Grok picks the meal, writes recipes, and web-searches for recipes and restaurants |
 | `XAI_MODEL` | Defaults to `grok-4.7` |
+| `ANTHROPIC_API_KEY` | Used when there's no Grok key: Claude does the same jobs (pick, recipes, web search) |
+| `CLAUDE_MODEL` | Defaults to `claude-opus-5-5` |
 | `GOOGLE_PLACES_API_KEY` | Real nearby restaurants with ratings and price levels (Places API, New) |
 
 ## How it works
@@ -48,7 +51,7 @@ never breaks on stage.
                                                                          Bayesian rating, filtered by budget
 ```
 
-- `server.js`: zero-dependency Node server. Calls Grok through the xAI **Responses API**
+- `server.js`: Node server with no framework. Calls Grok through the xAI **Responses API**
   with `json_schema` structured outputs and the `web_search` tool, and falls back to demo
   data on any failure.
 - `public/`: vanilla HTML/CSS/JS, styled like mama's kitchen.
