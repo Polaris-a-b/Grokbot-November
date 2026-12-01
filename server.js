@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EXTRA_DISHES } from './demo-dishes.js';
 import { callClaude, hasClaude, CLAUDE_MODEL, CLAUDE_WEB_MODEL } from './claude.js';
+import { osmRestaurants as fetchOsmRestaurants } from './osm-restaurants.js';
 
 // ---------------------------------------------------------------------------
 // Config
@@ -607,6 +608,23 @@ async function googleRestaurants(input, signal) {
   return { restaurants, source: 'google' };
 }
 
+async function osmRestaurants(input, signal) {
+  const dish = findDish(input.searchTerm) || findDish(input.dish);
+  const restaurants = await fetchOsmRestaurants({
+    dish: input.dish,
+    searchTerm: input.searchTerm,
+    cuisine: dish?.cuisine,
+    lat: input.lat,
+    lng: input.lng,
+    radiusMeters: input.radiusMeters,
+    budget: input.budget,
+    openNow: input.openNow,
+    signal,
+  });
+  if (!restaurants.length) throw new Error('OpenStreetMap: no matching places nearby');
+  return { restaurants, source: 'openstreetmap' };
+}
+
 async function grokRestaurants(input, signal) {
   const out = await callAI({
     name: 'restaurants',
@@ -647,7 +665,7 @@ const NAME_PARTS = {
   default: ['Golden', 'Corner', 'Lucky', 'Blue Door', 'Happy Fork', 'Copper Pot', 'Little Spoon', 'Harvest', 'Wild Thyme', 'Northside'],
 };
 const NAME_SUFFIX = ['Kitchen', 'House', 'Eatery', 'Bistro', 'Table', 'Café', 'Bar & Grill', 'Noodle Bar', 'Canteen'];
-const STREETS = ['Maple Ave', 'Oak St', 'Willow Ln', 'Harbor Way', 'Cedar Blvd', 'Juniper St', 'Elm Row', 'Lantern Ct', 'Birch Pl'];
+const STREETS = ['Queen St W', 'King St E', 'Dundas St W', 'College St', 'Spadina Ave', 'Yonge St', 'Bloor St W', 'Ossington Ave', 'Danforth Ave'];
 
 function demoRestaurants(input) {
   const rand = seededRandom(`${input.searchTerm}|${input.lat.toFixed(3)}|${input.lng.toFixed(3)}`);
@@ -732,6 +750,51 @@ function parseRestaurants(b) {
   };
 }
 
+function shortPlaceLabel(hit) {
+  const a = hit?.address || {};
+  const neighbourhood = a.neighbourhood || a.suburb || a.quarter || a.city_district;
+  const city = a.city || a.town || a.village || a.municipality;
+  const road = [a.house_number, a.road].filter(Boolean).join(' ');
+  const bits = [road || neighbourhood, city].filter(Boolean);
+  if (bits.length) return bits.join(', ');
+  const display = str(hit?.display_name);
+  return display ? display.split(',').slice(0, 2).map((p) => p.trim()).join(', ') : 'that spot';
+}
+
+async function nominatim(path, params) {
+  const url = new URL(`https://nominatim.openstreetmap.org/${path}`);
+  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, String(v));
+  const res = await fetchWithTimeout(url, {
+    headers: {
+      Accept: 'application/json',
+      'User-Agent': 'Grokbot/1.0 (hackathon meal planner; local demo)',
+    },
+  }, MEALDB_TIMEOUT_MS);
+  if (!res.ok) throw new Error(`Geocoder HTTP ${res.status}`);
+  return res.json();
+}
+
+async function geocodeAddress(address) {
+  const q = str(address);
+  if (!q) throw bad('address is required');
+  const params = { q, format: 'json', addressdetails: 1, limit: 1 };
+  // Soft Canada bias when the query already smells local.
+  if (/toronto|ontario|\bon\b|canada/i.test(q)) params.countrycodes = 'ca';
+  const results = await nominatim('search', params);
+  const hit = Array.isArray(results) ? results[0] : null;
+  const lat = Number(hit?.lat), lng = Number(hit?.lon);
+  if (!hit || !Number.isFinite(lat) || !Number.isFinite(lng)) throw bad(`Couldn't find "${q}". Try a street, neighbourhood, or city.`);
+  return { lat, lng, label: shortPlaceLabel(hit), address: str(hit.display_name) || q, source: 'nominatim' };
+}
+
+async function reverseGeocode(lat, lng) {
+  const hit = await nominatim('reverse', {
+    lat, lon: lng, format: 'json', addressdetails: 1, zoom: 16,
+  });
+  if (!hit || hit.error) throw new Error('reverse geocode failed');
+  return { lat, lng, label: shortPlaceLabel(hit), address: str(hit.display_name), source: 'nominatim' };
+}
+
 // ---------------------------------------------------------------------------
 // Route handlers (each falls back to demo data on any failure)
 // ---------------------------------------------------------------------------
@@ -793,6 +856,18 @@ const routes = {
     ai: AI === 'grok' ? (grokHealth.ok !== false ? 'grok' : null) : AI,
   }),
 
+  'POST /api/geocode': async (body) => {
+    const address = optStr(body.address, 'address');
+    if (address) return geocodeAddress(address);
+    if (typeof body.lat === 'number' && typeof body.lng === 'number') {
+      const lat = optNum(body.lat, 'lat', 0, -90, 90);
+      const lng = optNum(body.lng, 'lng', 0, -180, 180);
+      try { return await reverseGeocode(lat, lng); }
+      catch { return { lat, lng, label: `${lat.toFixed(4)}, ${lng.toFixed(4)}`, address: '', source: 'coords' }; }
+    }
+    throw bad('Provide an address, or lat and lng');
+  },
+
   'POST /api/decide': async (body) => {
     const input = parseDecide(body);
     return withFallback('decide', AI ? [(signal) => grokDecide(input, signal)] : [], () => demoDecide(input));
@@ -810,6 +885,8 @@ const routes = {
     const input = parseRestaurants(body);
     const attempts = [];
     if (GOOGLE_PLACES_API_KEY) attempts.push((signal) => googleRestaurants(input, signal));
+    // Free OpenStreetMap before the paid AI web search; AI only runs if OSM finds nothing.
+    attempts.push((signal) => osmRestaurants(input, signal));
     if (AI) attempts.push((signal) => grokRestaurants(input, signal));
     return withFallback('restaurants', attempts, () => demoRestaurants(input));
   },

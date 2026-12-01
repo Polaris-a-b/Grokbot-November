@@ -38,6 +38,10 @@ never breaks on stage.
 | `CLAUDE_MODEL` / `CLAUDE_WEB_MODEL` | Default `claude-haiku-5-5` for picks and recipes, `claude-sonnet-5-5` for web search |
 | `GOOGLE_PLACES_API_KEY` | Real nearby restaurants with ratings and price levels (Places API, New) |
 
+**Eat out without keys:** restaurant search uses **OpenStreetMap** (Overpass) for real places near
+you — defaulting to downtown Toronto when location permission is off. Add Google Places or an
+xAI key if you want ratings, review counts, and open-now filtering.
+
 ## How it works
 
 ```
@@ -47,8 +51,8 @@ never breaks on stage.
                                   Cook it                                           Eat out
                                      │                                                 │
                        /api/recipe (Grok writes one, or                  /api/restaurants (Google Places,
-                       TheMealDB → Grok web_search)                      or Grok web_search) → ranked by
-                                                                         Bayesian rating, filtered by budget
+                       TheMealDB → Grok web_search)                      Grok web_search, or OpenStreetMap)
+                                                                         → ranked by Bayesian rating / distance
 ```
 
 - `server.js`: Node server with no framework. Calls Grok through the xAI **Responses API**

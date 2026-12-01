@@ -765,6 +765,7 @@ input[type="checkbox"] { accent-color: var(--basil); width: 20px; height: 20px; 
 .loc-form { display: grid; gap: 10px; padding: 14px; border-radius: 12px; background: var(--butter-soft); border: 1px dashed var(--butter-deep); }
 .loc-fields { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
 .loc-fields .field { flex: 1 1 140px; }
+.loc-fields .loc-address-field { flex: 1 1 260px; min-width: min(100%, 220px); }
 
 /* ---------- recipe card ---------- */
 .recipe-card {

@@ -9,7 +9,12 @@
     history: 'grokbot.history.v1',
     auto: 'grokbot.automate.v1',
   };
-  const DEFAULT_COORDS = { lat: 37.7749, lng: -122.4194 };
+  const DEFAULT_PLACE = {
+    lat: 43.6532,
+    lng: -79.3832,
+    label: 'Nathan Phillips Square, Toronto',
+    address: 'Nathan Phillips Square, Toronto',
+  };
   const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
@@ -49,6 +54,7 @@
     'claude-web': 'Claude (searched the web)',
     themealdb: 'TheMealDB',
     google: 'Google Places',
+    openstreetmap: 'OpenStreetMap',
     demo: 'the demo pantry',
   };
 
@@ -267,7 +273,7 @@
     dish: null,           // {name, cuisine, emoji, why, searchTerm, estCostCook, estCostOut, source}
     alternatives: [],     // [{name, cuisine, emoji}]
     exclude: [],          // session-only re-roll exclusions
-    coords: null,         // {lat, lng, from: 'device'|'manual'|'default'}
+    coords: null,         // {lat, lng, label?, address?, from: 'device'|'manual'|'default'}
     servings: 2,
     recipeLoadedFor: null,
     placesLoadedFor: null,
@@ -767,6 +773,7 @@
   // ---------- eat out ----------
   const locLine = $('#location-line');
   const locForm = $('#loc-form');
+  const addressInput = $('#address');
 
   function getDeviceLocation() {
     return new Promise((resolve) => {
@@ -783,19 +790,46 @@
     });
   }
 
+  async function lookupAddress(address) {
+    const data = await api('/api/geocode', { address }, { timeout: 15000 });
+    if (!data || !Number.isFinite(data.lat) || !Number.isFinite(data.lng)) {
+      throw new Error('I couldn\'t place that address on the map.');
+    }
+    return data;
+  }
+
+  async function labelCoords(lat, lng) {
+    try {
+      const data = await api('/api/geocode', { lat, lng }, { timeout: 12000 });
+      return {
+        lat, lng,
+        label: str(data.label) || 'you',
+        address: str(data.address) || addressInput.value || '',
+      };
+    } catch {
+      return { lat, lng, label: 'you', address: '' };
+    }
+  }
+
+  function setAddressField(place) {
+    if (!place) return;
+    addressInput.value = str(place.address) || str(place.label) || addressInput.value;
+  }
+
   function renderLocationLine() {
     const c = state.coords;
     if (!c) { locLine.textContent = 'Asking where you are…'; return; }
     const changeBtn = el('button', {
       type: 'button', class: 'link-btn', text: locForm.hidden ? 'Change' : 'Hide',
-      on: { click: () => { locForm.hidden = !locForm.hidden; renderLocationLine(); if (!locForm.hidden) $('#lat').focus(); } },
+      on: { click: () => { locForm.hidden = !locForm.hidden; renderLocationLine(); if (!locForm.hidden) addressInput.focus(); } },
       attrs: { 'aria-expanded': String(!locForm.hidden), 'aria-controls': 'loc-form' },
     });
+    const label = str(c.label);
     const where = c.from === 'device'
-      ? 'Looking near you (from your device).'
+      ? (label && label !== 'you' ? `Looking near you (${label}).` : 'Looking near you (from your device).')
       : c.from === 'manual'
-        ? `Looking near ${c.lat.toFixed(4)}, ${c.lng.toFixed(4)}.`
-        : 'Looking near San Francisco (the default spot).';
+        ? `Looking near ${label || 'that address'}.`
+        : `Looking near ${label || 'downtown Toronto'} (the default spot).`;
     locLine.replaceChildren(el('span', { text: '📍', attrs: { 'aria-hidden': 'true' } }), where, changeBtn);
   }
 
@@ -809,17 +843,16 @@
       out.replaceChildren(potLoader('places', { small: true }));
       const res = await getDeviceLocation();
       if (res.error) {
-        state.coords = { ...DEFAULT_COORDS, from: 'default' };
-        $('#lat').value = DEFAULT_COORDS.lat;
-        $('#lng').value = DEFAULT_COORDS.lng;
+        state.coords = { ...DEFAULT_PLACE, from: 'default' };
+        setAddressField(DEFAULT_PLACE);
         $('#loc-note').textContent = res.error === 'denied'
-          ? 'No location permission — that\'s alright. I\'m assuming San Francisco for now; change it if you like.'
-          : 'I couldn\'t find where you are, so I\'m assuming San Francisco. Change it if you like.';
+          ? 'No location permission — that\'s alright. I\'m assuming Nathan Phillips Square in Toronto; type another address if you like.'
+          : 'I couldn\'t find where you are, so I\'m assuming Nathan Phillips Square in Toronto. Type another address if you like.';
         locForm.hidden = false;
       } else {
-        state.coords = { lat: res.lat, lng: res.lng, from: 'device' };
-        $('#lat').value = res.lat.toFixed(5);
-        $('#lng').value = res.lng.toFixed(5);
+        const place = await labelCoords(res.lat, res.lng);
+        state.coords = { ...place, from: 'device' };
+        setAddressField(place);
         getWeather(); // warm the cache for the next decide (silent, best-effort)
       }
       locating = false;
@@ -828,19 +861,33 @@
     fetchRestaurants();
   }
 
-  locForm.addEventListener('submit', (e) => {
+  locForm.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const lat = Number($('#lat').value);
-    const lng = Number($('#lng').value);
-    if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lng) || lng < -180 || lng > 180 || $('#lat').value === '' || $('#lng').value === '') {
-      toast('Those coordinates look a bit off, dear. Latitude −90 to 90, longitude −180 to 180.');
+    const address = str(addressInput.value);
+    if (!address) {
+      toast('Type an address or neighbourhood, dear — something like "Queen & Spadina, Toronto".');
+      addressInput.focus();
       return;
     }
-    state.coords = { lat, lng, from: 'manual' };
-    getWeather(); // warm the cache for the next decide (silent, best-effort)
-    $('#loc-note').textContent = 'Got it. Change the numbers any time.';
-    renderLocationLine();
-    fetchRestaurants();
+    const btn = locForm.querySelector('button[type="submit"]');
+    const prev = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Finding…';
+    try {
+      const place = await lookupAddress(address);
+      state.coords = { ...place, from: 'manual' };
+      setAddressField(place);
+      getWeather(); // warm the cache for the next decide (silent, best-effort)
+      $('#loc-note').textContent = `Got it — ${place.label}. Change the address any time.`;
+      renderLocationLine();
+      fetchRestaurants();
+    } catch (err) {
+      toast(err.message || 'I couldn\'t find that address.');
+      addressInput.focus();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prev;
+    }
   });
 
   $('#restaurants-btn').addEventListener('click', () => (state.coords ? fetchRestaurants() : startEatOut()));

@@ -18,6 +18,12 @@ const ENDPOINTS = [
 const USER_AGENT = 'Grokbot-hackathon-demo/1.0 (OpenStreetMap restaurant lookup)';
 const TOTAL_TIMEOUT_MS = 15000;
 const HEDGE_DELAY_MS = 3000; // if a server hasn't answered by then, also ask the next mirror
+// Up to this radius we download every named restaurant in the area once (~1,500 places / ~700 KB for 3 km
+// of central SF) and cache it, so every later dish search near the same spot is instant and costs Overpass nothing.
+const AREA_MAX_RADIUS = 5000;
+const AREA_HEADROOM_M = 300; // fetch a bit wider so small moves still hit the cache
+const CACHE_TTL_MS = 30 * 60 * 1000;
+const CACHE_MAX_ENTRIES = 30;
 const MAX_RESULTS = 5;
 
 // ---------------------------------------------------------------------------
@@ -258,6 +264,48 @@ function buildQuery(target, lat, lng, radius) {
     q += `.all out center tags 200;\n`;
   }
   return q;
+}
+
+function buildAreaQuery(lat, lng, radius) {
+  const around = `(around:${Math.round(radius)},${lat.toFixed(6)},${lng.toFixed(6)})`;
+  const base = '["amenity"~"^(restaurant|fast_food)$"]["name"]';
+  return `[out:json][timeout:12][maxsize:67108864];\n(\n  node${around}${base};\n  way${around}${base};\n);\nout center tags 6000;\n`;
+}
+
+// --- area cache (raw OSM elements; open-now etc. are evaluated per request) ---
+const areaCache = new Map(); // key -> { lat, lng, radius, at, promise }
+
+const withAbort = (promise, signal) => {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('Aborted'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error('Aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+      (e) => { signal.removeEventListener('abort', onAbort); reject(e); },
+    );
+  });
+};
+
+async function fetchElements(target, lat, lng, radius, signal) {
+  if (radius > AREA_MAX_RADIUS) {
+    // Too big to download everything: ask Overpass for matching places plus a nearby sample instead.
+    return (await overpass(buildQuery(target, lat, lng, radius), signal)).elements;
+  }
+  const now = Date.now();
+  for (const [key, e] of areaCache) if (now - e.at > CACHE_TTL_MS) areaCache.delete(key);
+  for (const e of areaCache.values()) {
+    if (haversine(e.lat, e.lng, lat, lng) + radius <= e.radius) return withAbort(e.promise, signal);
+  }
+  const fetchRadius = Math.min(AREA_MAX_RADIUS, radius + AREA_HEADROOM_M);
+  const key = `${lat.toFixed(4)},${lng.toFixed(4)},${fetchRadius}`;
+  // Shared by concurrent callers, so one caller aborting doesn't cancel it for the others (it still has its 15s cap).
+  const promise = overpass(buildAreaQuery(lat, lng, fetchRadius)).then((json) => json.elements);
+  areaCache.set(key, { lat, lng, radius: fetchRadius, at: now, promise });
+  promise.catch(() => areaCache.delete(key)); // never cache failures
+  while (areaCache.size > CACHE_MAX_ENTRIES) areaCache.delete(areaCache.keys().next().value);
+  return withAbort(promise, signal);
 }
 
 async function queryEndpoint(url, query, signal) {
@@ -528,12 +576,12 @@ export async function osmRestaurants({ dish, searchTerm, cuisine, lat, lng, radi
   const radius = Math.min(Math.max(Number(radiusMeters) || 3000, 100), 50000);
   const target = buildTarget({ dish, searchTerm, cuisine });
 
-  const json = await overpass(buildQuery(target, lat, lng, radius), signal);
+  const elements = await fetchElements(target, lat, lng, radius, signal);
   const now = new Date();
 
   const seen = new Set();
   const places = [];
-  for (const el of json.elements) {
+  for (const el of elements) {
     const key = `${el.type}/${el.id}`;
     if (seen.has(key)) continue;
     seen.add(key);
