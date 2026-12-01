@@ -490,6 +490,117 @@ async function googleRestaurants(input) {
   return { restaurants, source: 'google' };
 }
 
+// OpenStreetMap Overpass — real nearby places, no API key. Great for Toronto demos.
+const OVERPASS_ENDPOINTS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+];
+const OSM_CUISINE = {
+  thai: 'thai', indian: 'indian', italian: 'italian|pizza', mexican: 'mexican|tex-mex',
+  japanese: 'japanese|sushi|ramen', vietnamese: 'vietnamese|pho', korean: 'korean',
+  chinese: 'chinese|dim_sum', american: 'american|burger|steak', french: 'french',
+  mediterranean: 'mediterranean|greek|lebanese', 'middle eastern': 'middle_eastern|lebanese|turkish|falafel',
+};
+const escapeOverpassRe = (s) => String(s).replace(/[\\.^$|?*+()[\]{}]/g, '\\$&');
+
+function osmCuisinePattern(input) {
+  const dish = findDish(input.searchTerm) || findDish(input.dish);
+  const key = (dish?.cuisine || '').toLowerCase();
+  if (key && OSM_CUISINE[key]) return OSM_CUISINE[key];
+  const bits = words(`${input.searchTerm} ${input.dish}`).slice(0, 4);
+  return bits.map(escapeOverpassRe).join('|') || null;
+}
+
+function osmNamePattern(input) {
+  const raw = words(`${input.searchTerm} ${input.dish}`).slice(0, 5).map(escapeOverpassRe);
+  if (!raw.length) return null;
+  // Allow light separators between dish words: "pad thai" → "pad.?thai"
+  const term = escapeOverpassRe(String(input.searchTerm || '').trim()).replace(/\s+/g, '.?');
+  return [...new Set([term, ...raw].filter(Boolean))].join('|');
+}
+
+function osmAddress(tags = {}) {
+  const line = [tags['addr:housenumber'], tags['addr:street']].filter(Boolean).join(' ');
+  return [line, tags['addr:city'] || tags['addr:suburb'], tags['addr:postcode']].filter(Boolean).join(', ');
+}
+
+function osmPriceLevel(tags = {}) {
+  const raw = tags.price || tags['price:range'] || tags.price_range || '';
+  const dollars = String(raw).match(/\$+/);
+  if (dollars) return clamp(dollars[0].length, 1, 4);
+  if (/^cheap|budget|inexpensive$/i.test(raw)) return 1;
+  if (/^moderate|mid/i.test(raw)) return 2;
+  if (/^expensive|splurge/i.test(raw)) return 3;
+  return null;
+}
+
+async function queryOverpass(query) {
+  let lastErr;
+  for (const url of OVERPASS_ENDPOINTS) {
+    try {
+      const res = await fetchWithTimeout(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'User-Agent': 'Grokbot/1.0 (hackathon meal planner; local demo)',
+        },
+        body: new URLSearchParams({ data: query }).toString(),
+      }, WEB_TIMEOUT_MS);
+      if (!res.ok) throw new Error(`Overpass HTTP ${res.status}`);
+      const data = await res.json();
+      if (!Array.isArray(data?.elements)) throw new Error('Overpass: bad payload');
+      return data.elements;
+    } catch (err) {
+      lastErr = err;
+      console.error(`[restaurants:osm] ${url}: ${err.message}`);
+    }
+  }
+  throw lastErr || new Error('Overpass unavailable');
+}
+
+async function osmRestaurants(input) {
+  const radius = Math.round(clamp(input.radiusMeters, 100, 50000));
+  const cuisineRe = osmCuisinePattern(input);
+  const nameRe = osmNamePattern(input);
+  const around = `(around:${radius},${input.lat},${input.lng})`;
+  const amenity = '["amenity"~"^(restaurant|fast_food|cafe)$"]';
+  const parts = [];
+  if (cuisineRe) parts.push(`nwr${amenity}["cuisine"~"${cuisineRe}",i]${around};`);
+  if (nameRe) parts.push(`nwr${amenity}["name"~"${nameRe}",i]${around};`);
+  if (!parts.length) parts.push(`nwr${amenity}${around};`);
+  const query = `[out:json][timeout:25];(${parts.join('')});out center tags;`;
+  const elements = await queryOverpass(query);
+  const seen = new Set();
+  const items = [];
+  for (const el of elements) {
+    const tags = el.tags || {};
+    const name = str(tags.name);
+    if (!name) continue;
+    const lat = numOrNull(el.lat) ?? numOrNull(el.center?.lat);
+    const lng = numOrNull(el.lon) ?? numOrNull(el.center?.lon);
+    const key = `${name.toLowerCase()}|${lat}|${lng}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const address = osmAddress(tags);
+    items.push({
+      name,
+      rating: null,
+      reviews: null,
+      priceLevel: osmPriceLevel(tags),
+      address,
+      distanceMeters: lat != null && lng != null ? haversine(input.lat, input.lng, lat, lng) : null,
+      mapsUrl: mapsSearchUrl(`${name}${address ? `, ${address}` : ''}`.trim()),
+      openNow: null,
+      why: `A real spot on OpenStreetMap near you${tags.cuisine ? `, tagged for ${String(tags.cuisine).replace(/_/g, ' ').split(';')[0]}` : ''}. Great for ${input.searchTerm}.`,
+    });
+  }
+  // Prefer closer places when OSM has no ratings.
+  items.sort((a, b) => (a.distanceMeters ?? 1e9) - (b.distanceMeters ?? 1e9));
+  const restaurants = rankRestaurants(items, input.budget, input.searchTerm);
+  if (!restaurants.length) throw new Error('OpenStreetMap: no matching places nearby');
+  return { restaurants, source: 'openstreetmap' };
+}
+
 async function grokRestaurants(input) {
   const out = await callGrok({
     name: 'restaurants',
@@ -527,7 +638,7 @@ const NAME_PARTS = {
   default: ['Golden', 'Corner', 'Lucky', 'Blue Door', 'Happy Fork'],
 };
 const NAME_SUFFIX = ['Kitchen', 'House', 'Eatery', 'Bistro', 'Table', 'Café', 'Bar & Grill', 'Noodle Bar', 'Canteen'];
-const STREETS = ['Maple Ave', 'Oak St', 'Willow Ln', 'Harbor Way', 'Cedar Blvd', 'Juniper St', 'Elm Row', 'Lantern Ct', 'Birch Pl'];
+const STREETS = ['Queen St W', 'King St E', 'Dundas St W', 'College St', 'Spadina Ave', 'Yonge St', 'Bloor St W', 'Ossington Ave', 'Danforth Ave'];
 
 function demoRestaurants(input) {
   const rand = seededRandom(`${input.searchTerm}|${input.lat.toFixed(3)}|${input.lng.toFixed(3)}`);
@@ -608,6 +719,51 @@ function parseRestaurants(b) {
   };
 }
 
+function shortPlaceLabel(hit) {
+  const a = hit?.address || {};
+  const neighbourhood = a.neighbourhood || a.suburb || a.quarter || a.city_district;
+  const city = a.city || a.town || a.village || a.municipality;
+  const road = [a.house_number, a.road].filter(Boolean).join(' ');
+  const bits = [road || neighbourhood, city].filter(Boolean);
+  if (bits.length) return bits.join(', ');
+  const display = str(hit?.display_name);
+  return display ? display.split(',').slice(0, 2).map((p) => p.trim()).join(', ') : 'that spot';
+}
+
+async function nominatim(path, params) {
+  const url = new URL(`https://nominatim.openstreetmap.org/${path}`);
+  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, String(v));
+  const res = await fetchWithTimeout(url, {
+    headers: {
+      Accept: 'application/json',
+      'User-Agent': 'Grokbot/1.0 (hackathon meal planner; local demo)',
+    },
+  }, MEALDB_TIMEOUT_MS);
+  if (!res.ok) throw new Error(`Geocoder HTTP ${res.status}`);
+  return res.json();
+}
+
+async function geocodeAddress(address) {
+  const q = str(address);
+  if (!q) throw bad('address is required');
+  const params = { q, format: 'json', addressdetails: 1, limit: 1 };
+  // Soft Canada bias when the query already smells local.
+  if (/toronto|ontario|\bon\b|canada/i.test(q)) params.countrycodes = 'ca';
+  const results = await nominatim('search', params);
+  const hit = Array.isArray(results) ? results[0] : null;
+  const lat = Number(hit?.lat), lng = Number(hit?.lon);
+  if (!hit || !Number.isFinite(lat) || !Number.isFinite(lng)) throw bad(`Couldn't find "${q}". Try a street, neighbourhood, or city.`);
+  return { lat, lng, label: shortPlaceLabel(hit), address: str(hit.display_name) || q, source: 'nominatim' };
+}
+
+async function reverseGeocode(lat, lng) {
+  const hit = await nominatim('reverse', {
+    lat, lon: lng, format: 'json', addressdetails: 1, zoom: 16,
+  });
+  if (!hit || hit.error) throw new Error('reverse geocode failed');
+  return { lat, lng, label: shortPlaceLabel(hit), address: str(hit.display_name), source: 'nominatim' };
+}
+
 // ---------------------------------------------------------------------------
 // Route handlers (each falls back to demo data on any failure)
 // ---------------------------------------------------------------------------
@@ -620,6 +776,18 @@ async function withFallback(label, attempts, fallback) {
 
 const routes = {
   'GET /api/status': async () => ({ grok: Boolean(XAI_API_KEY), places: Boolean(GOOGLE_PLACES_API_KEY), model: XAI_MODEL }),
+
+  'POST /api/geocode': async (body) => {
+    const address = optStr(body.address, 'address');
+    if (address) return geocodeAddress(address);
+    if (typeof body.lat === 'number' && typeof body.lng === 'number') {
+      const lat = optNum(body.lat, 'lat', 0, -90, 90);
+      const lng = optNum(body.lng, 'lng', 0, -180, 180);
+      try { return await reverseGeocode(lat, lng); }
+      catch { return { lat, lng, label: `${lat.toFixed(4)}, ${lng.toFixed(4)}`, address: '', source: 'coords' }; }
+    }
+    throw bad('Provide an address, or lat and lng');
+  },
 
   'POST /api/decide': async (body) => {
     const input = parseDecide(body);
@@ -639,6 +807,7 @@ const routes = {
     const attempts = [];
     if (GOOGLE_PLACES_API_KEY) attempts.push(() => googleRestaurants(input));
     if (XAI_API_KEY) attempts.push(() => grokRestaurants(input));
+    attempts.push(() => osmRestaurants(input)); // real OSM places (no key) — Toronto works great
     return withFallback('restaurants', attempts, () => demoRestaurants(input));
   },
 };
