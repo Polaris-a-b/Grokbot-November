@@ -14,10 +14,12 @@ const XAI_API_KEY = process.env.XAI_API_KEY?.trim() || '';
 const XAI_MODEL = process.env.XAI_MODEL?.trim() || 'grok-4.7';
 const GOOGLE_PLACES_API_KEY = process.env.GOOGLE_PLACES_API_KEY?.trim() || '';
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
-const TIMEOUT_MS = 25_000; // plain Grok / Google calls
-const WEB_TIMEOUT_MS = 45_000; // Grok + web_search is slower; still falls back to demo
-const MEALDB_TIMEOUT_MS = 10_000;
-const DIETS = ['vegetarian', 'vegan', 'gluten-free', 'dairy-free', 'halal'];
+const TIMEOUT_MS = 25_000; // plain Grok calls
+const WEB_TIMEOUT_MS = 30_000; // Grok + web_search is slower; still falls back to demo
+const GOOGLE_TIMEOUT_MS = 12_000;
+const MEALDB_TIMEOUT_MS = 8_000;
+const ROUTE_DEADLINE_MS = 35_000; // the browser gives up at 45s, so every route answers well before that
+const DIETS = ['vegetarian', 'vegan', 'gluten-free', 'dairy-free', 'halal', 'low-carb'];
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -36,9 +38,17 @@ const joinNice = (a) => (a.length <= 1 ? a.join('') : `${a.slice(0, -1).join(', 
 const mapsSearchUrl = (q) => `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q)}`;
 const str = (v, fallback = '') => (typeof v === 'string' ? v.trim() : v == null ? fallback : String(v).trim());
 const numOrNull = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// Whole-word (or whole-phrase) match, so "dal" doesn't match "medallions".
+const hasWord = (hay, needle) => Boolean(needle) && new RegExp(`(?<![\\p{L}\\p{N}])${escapeRe(needle)}(?![\\p{L}\\p{N}])`, 'iu').test(hay);
+// Light singularizer so "eggs"/"egg", "tomatoes"/"tomato", "steaks"/"steak" compare equal.
+const singular = (w) => (w.length > 3 ? w.replace(/ies$/, 'y').replace(/(o|ss|sh|ch|x)es$/, '$1').replace(/([^s])s$/, '$1') : w);
+const tokens = (s) => String(s || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean).map(singular);
+const hasPhrase = (hay, needle) => needle.length > 0 && hay.some((_, i) => needle.every((t, j) => hay[i + j] === t));
 
 async function fetchWithTimeout(url, opts = {}, ms = TIMEOUT_MS) {
-  return fetch(url, { ...opts, signal: AbortSignal.timeout(ms) });
+  const timeout = AbortSignal.timeout(ms);
+  return fetch(url, { ...opts, signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout });
 }
 
 function haversine(lat1, lng1, lat2, lng2) {
@@ -62,10 +72,10 @@ function seededRandom(seedStr) {
 
 // ---------------------------------------------------------------------------
 // Demo dish catalog
-// tags: v=vegetarian vg=vegan gf=gluten-free df=dairy-free h=halal
+// tags: v=vegetarian vg=vegan gf=gluten-free df=dairy-free h=halal lc=low-carb
 // meals: L / D / LD. Ingredients for 2 servings: "item=qty; ..."
 // ---------------------------------------------------------------------------
-const TAG = { v: 'vegetarian', vg: 'vegan', gf: 'gluten-free', df: 'dairy-free', h: 'halal' };
+const TAG = { v: 'vegetarian', vg: 'vegan', gf: 'gluten-free', df: 'dairy-free', h: 'halal', lc: 'low-carb' };
 const D = (name, cuisine, emoji, meals, tags, mins, costCook, costOut, searchTerm, style, main, keywords, ingr) => ({
   name, cuisine, emoji, searchTerm, style, main, keywords, mins, costCook, costOut,
   meals: { lunch: meals.includes('L'), dinner: meals.includes('D') },
@@ -77,7 +87,7 @@ const DISHES = [
   D('Pad Thai', 'Thai', '🍜', 'LD', 'gf df h', 30, 5.5, 22, 'pad thai', 'stirfry', 'chicken or shrimp', 'noodles sweet tangy peanut', 'rice noodles=8 oz; chicken or shrimp=8 oz; eggs=2; bean sprouts=1 cup; green onions=3; tamarind paste=2 tbsp; fish sauce=2 tbsp; brown sugar=1 tbsp; roasted peanuts=1/4 cup; lime=1'),
   D('Chicken Tikka Masala', 'Indian', '🍛', 'D', 'gf h', 45, 6.5, 26, 'tikka masala', 'curry', 'chicken', 'spicy creamy comfort warm curry', 'chicken thighs=1 lb; plain yogurt=1/2 cup; garam masala=2 tsp; onion=1; garlic=3 cloves; ginger=1 tbsp; crushed tomatoes=14 oz; heavy cream=1/2 cup; basmati rice=1 cup'),
   D('Margherita Pizza', 'Italian', '🍕', 'LD', 'v', 40, 5, 24, 'margherita pizza', 'bake', 'pizza', 'cheesy comfort pizza', 'pizza dough=1 lb; crushed tomatoes=1 cup; fresh mozzarella=8 oz; fresh basil=1 handful; olive oil=2 tbsp; garlic=1 clove; salt=1 pinch'),
-  D('Chicken Caesar Salad', 'American', '🥗', 'L', 'h', 15, 6, 19, 'caesar salad', 'salad', 'chicken', 'light fresh healthy crunchy salad', 'romaine lettuce=2 heads; chicken breast=2; parmesan=1/2 cup; croutons=1 cup; caesar dressing=1/3 cup; lemon=1/2'),
+  D('Chicken Caesar Salad', 'American', '🥗', 'L', 'h lc', 15, 6, 19, 'caesar salad', 'salad', 'chicken', 'light fresh healthy crunchy salad', 'romaine lettuce=2 heads; chicken breast=2; parmesan=1/2 cup; croutons=1 cup; caesar dressing=1/3 cup; lemon=1/2'),
   D('Beef Pho', 'Vietnamese', '🍲', 'LD', 'gf df h', 50, 7, 20, 'pho', 'soup', 'beef', 'noodles soup warm brothy cozy', 'beef broth=6 cups; thinly sliced beef=8 oz; rice noodles=8 oz; onion=1; ginger=2 in piece; star anise=3; cinnamon stick=1; fish sauce=2 tbsp; bean sprouts=1 cup; thai basil and lime=to serve'),
   D('Chicken Burrito Bowl', 'Mexican', '🌯', 'LD', 'gf h', 25, 5.5, 16, 'burrito bowl', 'bowl', 'chicken', 'rice spicy hearty healthy', 'chicken breast=2; rice=1 cup; black beans=15 oz can; corn=1 cup; salsa=1/2 cup; avocado=1; cheddar=1/2 cup; lime=1; chili powder=1 tsp; cumin=1 tsp'),
   D('Teriyaki Salmon', 'Japanese', '🐟', 'D', 'df', 25, 11, 32, 'teriyaki salmon', 'grill', 'salmon', 'healthy sweet savory rice fish', 'salmon fillets=2; soy sauce=3 tbsp; mirin=2 tbsp; honey=1 tbsp; garlic=1 clove; ginger=1 tsp; rice=1 cup; broccoli=2 cups; sesame seeds=1 tsp'),
@@ -88,14 +98,14 @@ const DISHES = [
   D('Bibimbap', 'Korean', '🍚', 'LD', 'df h', 35, 6.5, 23, 'bibimbap', 'bowl', 'beef', 'rice spicy healthy colorful', 'rice=1 cup; ground beef=6 oz; spinach=2 cups; carrot=1; zucchini=1; bean sprouts=1 cup; eggs=2; gochujang=2 tbsp; sesame oil=1 tbsp'),
   D('Mushroom Risotto', 'Italian', '🍄', 'D', 'v gf h', 40, 6, 26, 'risotto', 'skillet', 'mushrooms', 'creamy cheesy comfort warm', 'arborio rice=1 cup; mushrooms=8 oz; vegetable broth=4 cups; onion=1/2; garlic=2 cloves; parmesan=1/2 cup; butter=2 tbsp'),
   D('Baja Fish Tacos', 'Mexican', '🌮', 'LD', 'gf df h', 25, 7, 20, 'fish tacos', 'wrap', 'fish', 'fresh crunchy light fish tangy tacos', 'white fish fillets=12 oz; corn tortillas=6; cabbage=2 cups; lime=2; chili powder=1 tsp; avocado=1; cilantro=1 handful; mayo=1/4 cup'),
-  D('Chicken Souvlaki Plate', 'Greek', '🥙', 'LD', 'gf h', 30, 6.5, 21, 'souvlaki', 'grill', 'chicken', 'fresh grilled healthy tangy', 'chicken breast=1 lb; lemon=1; olive oil=3 tbsp; oregano=2 tsp; garlic=2 cloves; tzatziki=1/2 cup; tomato=1; cucumber=1; red onion=1/2; rice=1 cup'),
+  D('Chicken Souvlaki Plate', 'Greek', '🥙', 'LD', 'gf h lc', 30, 6.5, 21, 'souvlaki', 'grill', 'chicken', 'fresh grilled healthy tangy', 'chicken breast=1 lb; lemon=1; olive oil=3 tbsp; oregano=2 tsp; garlic=2 cloves; tzatziki=1/2 cup; tomato=1; cucumber=1; red onion=1/2; romaine lettuce=1 head'),
   D('Tomato Soup & Grilled Cheese', 'American', '🥪', 'L', 'v', 20, 3.5, 15, 'grilled cheese', 'soup', 'tomatoes', 'cheesy comfort warm cozy soup sandwich', 'crushed tomatoes=28 oz; vegetable broth=1 cup; onion=1/2; butter=2 tbsp; sandwich bread=4 slices; cheddar=4 slices; basil=1 pinch'),
   D('Ahi Poke Bowl', 'Hawaiian', '🐟', 'L', 'df h', 15, 12, 20, 'poke bowl', 'bowl', 'tuna', 'fresh light healthy rice fish raw', 'sushi-grade tuna=8 oz; soy sauce=2 tbsp; sesame oil=1 tbsp; sushi rice=1 cup; avocado=1; cucumber=1; edamame=1/2 cup; green onions=2; sesame seeds=1 tsp'),
   D('Thai Green Curry', 'Thai', '🍛', 'D', 'gf df h', 30, 6, 22, 'green curry', 'curry', 'chicken', 'spicy creamy warm coconut curry', 'green curry paste=3 tbsp; coconut milk=14 oz; chicken thighs=1 lb; bamboo shoots=1 cup; bell pepper=1; thai basil=1 handful; fish sauce=1 tbsp; jasmine rice=1 cup'),
   D('Classic Cheeseburger', 'American', '🍔', 'LD', 'h', 20, 6.5, 21, 'burger', 'grill', 'beef patties', 'cheesy comfort hearty juicy burger', 'ground beef=10 oz; burger buns=2; cheddar=2 slices; lettuce=2 leaves; tomato=1; red onion=1/2; pickles=6 slices; ketchup and mustard=to taste'),
   D('Tofu Veggie Stir-Fry', 'Chinese', '🥦', 'LD', 'vg h', 20, 4.5, 17, 'tofu stir fry', 'stirfry', 'tofu', 'healthy light quick rice savory', 'extra-firm tofu=14 oz; broccoli=2 cups; bell pepper=1; snap peas=1 cup; soy sauce=3 tbsp; garlic=2 cloves; ginger=1 tbsp; cornstarch=1 tbsp; rice=1 cup'),
   D('Kung Pao Chicken', 'Chinese', '🌶️', 'D', 'df h', 25, 5.5, 19, 'kung pao chicken', 'stirfry', 'chicken', 'spicy savory crunchy rice', 'chicken thighs=1 lb; dried chilies=8; roasted peanuts=1/3 cup; soy sauce=2 tbsp; rice vinegar=1 tbsp; sugar=1 tbsp; garlic=3 cloves; green onions=3; cornstarch=1 tbsp; rice=1 cup'),
-  D('Shakshuka', 'Middle Eastern', '🍳', 'L', 'v gf h', 25, 4, 18, 'shakshuka', 'skillet', 'eggs', 'spicy warm cozy eggs brunch', 'eggs=4; crushed tomatoes=28 oz; bell pepper=1; onion=1; garlic=3 cloves; cumin=1 tsp; paprika=1 tsp; feta=1/3 cup; crusty bread=to serve'),
+  D('Shakshuka', 'Middle Eastern', '🍳', 'L', 'v gf h lc', 25, 4, 18, 'shakshuka', 'skillet', 'eggs', 'spicy warm cozy eggs brunch', 'eggs=4; crushed tomatoes=28 oz; bell pepper=1; onion=1; garlic=3 cloves; cumin=1 tsp; paprika=1 tsp; feta=1/3 cup; crusty bread=to serve'),
   D('Minestrone Soup', 'Italian', '🥣', 'L', 'vg h', 40, 3.5, 14, 'minestrone', 'soup', 'beans', 'soup warm healthy hearty cozy', 'vegetable broth=4 cups; cannellini beans=15 oz can; diced tomatoes=14 oz; carrot=1; celery=2 stalks; zucchini=1; small pasta=1/2 cup; onion=1; garlic=2 cloves; spinach=2 cups'),
   D('Chicken Quesadillas', 'Mexican', '🧀', 'L', 'h', 15, 4.5, 15, 'quesadilla', 'skillet', 'chicken', 'cheesy quick comfort', 'flour tortillas=4; cooked chicken=1 1/2 cups; monterey jack=1 1/2 cups; bell pepper=1; salsa=1/2 cup; sour cream=to serve'),
   D('Lemon Herb Roast Chicken', 'Mediterranean', '🍗', 'D', 'gf df h', 55, 7, 27, 'roast chicken', 'bake', 'chicken', 'hearty comfort warm healthy', 'chicken thighs=4; baby potatoes=1 lb; carrots=3; lemon=1; garlic=4 cloves; rosemary=2 sprigs; olive oil=3 tbsp'),
@@ -105,18 +115,37 @@ const DISHES = [
   D('Pesto Pasta', 'Italian', '🍝', 'LD', 'v', 20, 4.5, 21, 'pesto pasta', 'pasta', 'cherry tomatoes', 'fresh quick pasta light', 'pasta=8 oz; basil pesto=1/2 cup; cherry tomatoes=1 cup; parmesan=1/4 cup; pine nuts=2 tbsp; lemon=1/2'),
   D('Beef Bulgogi', 'Korean', '🥩', 'D', 'df h', 30, 9, 28, 'bulgogi', 'stirfry', 'beef', 'sweet savory rice hearty', 'thinly sliced beef=1 lb; soy sauce=1/4 cup; brown sugar=2 tbsp; asian pear=1/2; garlic=4 cloves; sesame oil=1 tbsp; green onions=3; rice=1 cup'),
   D('Mediterranean Quinoa Bowl', 'Mediterranean', '🥗', 'L', 'vg gf h', 20, 5.5, 17, 'grain bowl', 'bowl', 'chickpeas', 'fresh light healthy salad', 'quinoa=1 cup; chickpeas=1 can; cucumber=1; cherry tomatoes=1 cup; kalamata olives=1/4 cup; red onion=1/4; hummus=1/2 cup; lemon=1; olive oil=2 tbsp'),
-  D('Steak Frites', 'French', '🥩', 'D', 'gf h', 30, 16, 45, 'steak frites', 'grill', 'steaks', 'hearty juicy indulgent', 'sirloin steaks=2; russet potatoes=2; butter=2 tbsp; garlic=2 cloves; thyme=2 sprigs; olive oil=2 tbsp; salt and pepper=to taste'),
+  D('Steak Frites', 'French', '🥩', 'D', 'gf h', 30, 16, 45, 'steak frites', 'grill', 'steaks', 'hearty juicy indulgent', 'beef sirloin steaks=2; russet potatoes=2; butter=2 tbsp; garlic=2 cloves; thyme=2 sprigs; olive oil=2 tbsp; salt and pepper=to taste'),
+  // Fits every diet (incl. vegan + low-carb), so a diet-safe pick always exists.
+  D('Crispy Tofu Lettuce Wraps', 'Chinese', '🥬', 'LD', 'vg gf h lc', 25, 5, 16, 'lettuce wraps', 'stirfry', 'tofu', 'fresh light healthy crunchy quick savory', 'extra-firm tofu=14 oz; butter lettuce=1 head; shiitake mushrooms=4 oz; water chestnuts=1/2 cup; tamari=3 tbsp; garlic=2 cloves; ginger=1 tbsp; green onions=3; sesame oil=1 tbsp; sriracha=1 tsp'),
 ];
 
 const findDish = (name) => {
   const n = String(name || '').toLowerCase().trim();
   if (!n) return null;
   return DISHES.find((d) => d.name.toLowerCase() === n || d.searchTerm === n)
-    || DISHES.find((d) => n.includes(d.searchTerm) || d.name.toLowerCase().includes(n)) || null;
+    || DISHES.find((d) => hasWord(n, d.searchTerm) || hasWord(d.name.toLowerCase(), n)) || null;
 };
 const dishText = (d) => `${d.name} ${d.cuisine} ${d.searchTerm} ${d.keywords} ${d.ingredients.map((i) => i.item).join(' ')}`.toLowerCase();
-const sameDish = (a, b) => { a = a.toLowerCase().trim(); b = b.toLowerCase().trim(); return a === b || (a.length > 3 && b.length > 3 && (a.includes(b) || b.includes(a))); };
-const pantryMatches = (d, pantry) => list(pantry).filter((p) => d.ingredients.some((i) => i.item.includes(p) || p.includes(i.item)));
+const sameDish = (a, b) => { a = a.toLowerCase().trim(); b = b.toLowerCase().trim(); return a === b || (a.length > 3 && b.length > 3 && (hasWord(a, b) || hasWord(b, a))); };
+
+// Which pantry items a dish uses. `main` = items that are the dish's main protein/ingredient
+// (d.main, or an ingredient line that contains it), e.g. "beef" for bulgogi but not "beef broth" alone.
+function pantryInfo(d, pantry) {
+  const mainToks = tokens(d.main);
+  const itemToks = d.ingredients.map((i) => tokens(i.item));
+  const mainItems = [mainToks, ...itemToks.filter((t) => hasPhrase(t, mainToks))];
+  const fits = (pt) => (t) => hasPhrase(t, pt) || hasPhrase(pt, t);
+  const main = [], other = [];
+  for (const p of list(pantry)) {
+    const pt = tokens(p);
+    if (!pt.length) continue;
+    if (mainItems.some(fits(pt))) main.push(p);
+    else if (itemToks.some(fits(pt))) other.push(p);
+  }
+  return { main, all: [...main, ...other] };
+}
+const pantryMatches = (d, pantry) => pantryInfo(d, pantry).all;
 
 function weatherMood(weather) {
   const w = String(weather || '').toLowerCase();
@@ -142,32 +171,43 @@ function demoDecide(input) {
   const cravingWords = words(input.cravings);
   const mood = weatherMood(input.weather);
   const budgetCap = { 1: 18, 2: 32, 3: 60, 4: Infinity }[input.budget];
-  const safe = DISHES.filter((d) => input.diet.every((x) => !DIETS.includes(x) || d.diets.has(x))
-    && !avoid.some((a) => dishText(d).includes(a))
-    && !input.recent.some((r) => sameDish(r, d.name) || sameDish(r, d.searchTerm)));
-  // Hard rules: diet, avoid, recent. Soft (relaxed if nothing left): time, meal.
-  let pool = safe.filter((d) => d.meals[input.meal] && d.mins <= input.timeMinutes);
-  if (!pool.length) pool = safe.filter((d) => d.mins <= input.timeMinutes);
-  if (!pool.length) pool = safe.filter((d) => d.meals[input.meal]);
-  if (!pool.length) pool = safe.length ? safe : DISHES;
+  const dietOk = (d) => input.diet.every((x) => !DIETS.includes(x) || d.diets.has(x));
+  const avoidOk = (d) => !avoid.some((a) => dishText(d).includes(a));
+  const notRecent = (d) => !input.recent.some((r) => sameDish(r, d.name) || sameDish(r, d.searchTerm));
+  // Hard rules: diet > avoid > recent. If nothing survives, relax recent first, then avoid; never diet.
+  // (Crispy Tofu Lettuce Wraps fits every diet, so the diet-only list is never empty.)
+  const dietSafe = DISHES.filter(dietOk);
+  const safeTiers = [dietSafe.filter((d) => avoidOk(d) && notRecent(d)), dietSafe.filter(avoidOk), dietSafe];
+  const safe = safeTiers.find((t) => t.length) || DISHES.filter((d) => DIETS.every((x) => d.diets.has(x)));
+  // Soft rules (relaxed if nothing left): time, meal.
+  const softFit = (dishes) => [
+    dishes.filter((d) => d.meals[input.meal] && d.mins <= input.timeMinutes),
+    dishes.filter((d) => d.mins <= input.timeMinutes), dishes.filter((d) => d.meals[input.meal]), dishes,
+  ].find((t) => t.length) || [];
+  const pool = softFit(safe);
 
-  const info = new Map(pool.map((d) => {
+  const info = new Map(safe.map((d) => {
     const text = dishText(d);
     const craved = cravingWords.filter((w) => text.includes(w));
-    const pantry = pantryMatches(d, input.pantry);
-    const weight = 1 + craved.length * 4 + pantry.length * 1.5 + (mood && d.keywords.includes(mood) ? 2 : 0) + (d.costOut <= budgetCap ? 1 : 0);
-    return [d, { craved, pantry, weight }];
+    const { all: pantry, main: pantryMain } = pantryInfo(d, input.pantry);
+    const weight = 1 + craved.length * 4 + pantry.length * 1.5 + pantryMain.length * 2 + (mood && d.keywords.includes(mood) ? 2 : 0) + (d.costOut <= budgetCap ? 1 : 0);
+    // Priority tier: craving + fridge > craving > fridge (main ingredient first) > everything else.
+    const c = craved.length > 0;
+    const tier = c && pantryMain.length ? 0 : c && pantry.length ? 1 : c ? 2 : pantryMain.length ? 3 : pantry.length ? 4 : 5;
+    return [d, { craved, pantry, weight, tier }];
   }));
-  // If anything matches what they're craving, pick from those: typing "burger" should get a burger.
-  const cravedPool = pool.filter((d) => info.get(d).craved.length);
-  const chosen = weightedPick(cravedPool.length ? cravedPool : pool, (d) => info.get(d).weight);
+  // Typing "burger" should get a burger and "beef" in the fridge should get a beef dish, even if that
+  // bends the soft time/meal rules; within the best tier, the soft rules still apply as far as they can.
+  const best = Math.min(...safe.map((d) => info.get(d).tier));
+  const chosen = weightedPick(softFit(safe.filter((d) => info.get(d).tier === best)), (d) => info.get(d).weight);
   const rest = pool.filter((d) => d !== chosen);
   const alternatives = [];
   while (alternatives.length < 2 && rest.length) {
     const a = weightedPick(rest, (d) => info.get(d).weight);
     alternatives.push(a); rest.splice(rest.indexOf(a), 1);
   }
-  for (const d of DISHES) if (alternatives.length < 2 && d !== chosen && !alternatives.includes(d)) alternatives.push(d);
+  // Pad only with diet-safe dishes, preferring ones that also respect avoid/recent.
+  for (const d of [...safe, ...dietSafe]) if (alternatives.length < 2 && d !== chosen && !alternatives.includes(d)) alternatives.push(d);
 
   return {
     dish: {
@@ -183,10 +223,10 @@ function demoDecide(input) {
 function demoWhy(d, { craved, pantry }, input, mood) {
   const reasons = [];
   if (craved.length) reasons.push(`you said you were craving ${input.cravings.trim()}`);
+  if (pantry.length) reasons.push(`you've already got ${joinNice(pantry.slice(0, 2))} in the fridge`);
   const moodFits = mood && d.keywords.includes(mood) && input.weather;
   if (mood === 'warm' && moodFits) reasons.push(`it's ${input.weather.trim()} out, so you need something warm and cozy`);
   if (mood === 'fresh' && moodFits) reasons.push(`with it ${input.weather.trim()} outside, something fresh will feel so good`);
-  if (pantry.length) reasons.push(`you already have ${joinNice(pantry.slice(0, 2))} at home`);
   const diets = input.diet.filter((x) => d.diets.has(x));
   if (diets.length) reasons.push(`it's ${joinNice(diets)} just like you need`);
   if (d.mins <= input.timeMinutes) reasons.push(`it comes together in about ${d.mins} minutes, well within your ${input.timeMinutes}-minute window`);
@@ -219,6 +259,7 @@ const DIET_SWAPS = {
   'gluten-free': 'use gluten-free pasta, bread or tortillas and tamari instead of soy sauce',
   'dairy-free': 'use olive oil instead of butter and a dairy-free cheese or skip it',
   halal: 'use halal-certified meat and skip any pork or wine',
+  'low-carb': 'skip the rice, noodles, bread or potatoes and serve it over greens or cauliflower rice',
 };
 
 function formatQty(qty, factor) {
@@ -287,7 +328,7 @@ function extractOutputText(data) {
   return parts.join('');
 }
 
-async function callGrok({ system, user, name, schema, webSearch = false }) {
+async function callGrok({ system, user, name, schema, webSearch = false, signal }) {
   if (!XAI_API_KEY) throw new Error('XAI_API_KEY not set');
   const body = {
     model: XAI_MODEL,
@@ -299,6 +340,7 @@ async function callGrok({ system, user, name, schema, webSearch = false }) {
     method: 'POST',
     headers: { Authorization: `Bearer ${XAI_API_KEY}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
   }, webSearch ? WEB_TIMEOUT_MS : TIMEOUT_MS);
   if (!res.ok) throw new Error(`xAI HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
   const text = extractOutputText(await res.json()).trim().replace(/^```(?:json)?\s*|\s*```$/g, '');
@@ -322,13 +364,14 @@ const RESTAURANTS_SCHEMA = S.obj({
   })),
 });
 
-async function grokDecide(input) {
+async function grokDecide(input, signal) {
   const out = await callGrok({
     name: 'meal_decision',
     schema: DECIDE_SCHEMA,
+    signal,
     system: `You are Grokbot, a warm, practical meal planner who decides what someone eats, like a loving mom who knows them well. Pick ONE specific, appealing dish for the requested meal.
-Hard rules: respect every diet restriction; never include anything listed in "avoid"; never pick anything in "recent" or a close variant of it; it must be cookable at home within timeMinutes; favour pantry items, cravings and the weather; keep restaurant cost in line with budget (1=$ cheap, 2=$$, 3=$$$, 4=$$$$).
-Fields: emoji = one food emoji. why = 1-2 warm, friendly sentences like a mom explaining her pick, referencing the user's actual inputs. searchTerm = short generic dish term for a restaurant search (e.g. "pad thai"). estCostCook = realistic USD per serving to cook at home at current (late-2026) US grocery prices, counting the ingredients you'd actually need to buy (e.g. a cheeseburger is ~$6-7, not $3). estCostOut = realistic USD per person at a typical US sit-down/fast-casual spot for that dish, including tax and tip (e.g. a burger ~$20). alternatives = exactly 2 other different dishes that also satisfy every hard rule.`,
+Hard rules: respect every diet restriction; never include anything listed in "avoid"; never pick anything in "recent" or a close variant of it; it must be cookable at home within timeMinutes; if "pantry" lists a protein or main ingredient (e.g. beef, chickpeas, salmon), the dish MUST be built around it as the star ingredient unless that conflicts with diet, avoid or recent; otherwise favour pantry items, cravings and the weather; keep restaurant cost in line with budget (1=$ cheap, 2=$$, 3=$$$, 4=$$$$).
+Fields: emoji = one food emoji. why = 1-2 warm, friendly sentences like a mom explaining her pick, referencing the user's actual inputs (if the dish uses a pantry item, say so by name). searchTerm = short generic dish term for a restaurant search (e.g. "pad thai"). estCostCook = realistic USD per serving to cook at home at current (late-2026) US grocery prices, counting the ingredients you'd actually need to buy (e.g. a cheeseburger is ~$6-7, not $3). estCostOut = realistic USD per person at a typical US sit-down/fast-casual spot for that dish, including tax and tip (e.g. a burger ~$20). alternatives = exactly 2 other different dishes that also satisfy every hard rule.`,
     user: JSON.stringify(input),
   });
   const d = out?.dish;
@@ -337,7 +380,12 @@ Fields: emoji = one food emoji. why = 1-2 warm, friendly sentences like a mom ex
   const alternatives = (Array.isArray(out.alternatives) ? out.alternatives : [])
     .filter((a) => a?.name && !sameDish(a.name, d.name))
     .slice(0, 2).map((a) => ({ name: str(a.name), cuisine: str(a.cuisine), emoji: str(a.emoji, '🍽️') || '🍽️' }));
-  if (alternatives.length < 2) alternatives.push(...demoDecide(input).alternatives.slice(0, 2 - alternatives.length));
+  // Pad with diet-safe demo picks (demoDecide never returns a dish that breaks the diet).
+  if (alternatives.length < 2) {
+    const demo = demoDecide(input);
+    const extra = [demo.dish, ...demo.alternatives].filter((a) => !sameDish(a.name, d.name) && !alternatives.some((x) => sameDish(x.name, a.name)));
+    alternatives.push(...extra.slice(0, 2 - alternatives.length).map((a) => ({ name: a.name, cuisine: a.cuisine, emoji: a.emoji })));
+  }
   return {
     dish: {
       name: str(d.name), cuisine: str(d.cuisine), emoji: str(d.emoji) || '🍽️', why: str(d.why),
@@ -363,12 +411,12 @@ function normalizeRecipe(r, input, fallbackTitle) {
   };
 }
 
-async function grokRecipe(input, { web }) {
+async function grokRecipe(input, { web, signal }) {
   const constraints = `Dish: ${input.dish}. Servings: ${input.servings}. Max total time: ${input.timeMinutes} minutes. Diet: ${input.diet.join(', ') || 'none'}. Pantry on hand: ${input.pantry || 'unknown'}.`;
   const system = web
     ? 'You find real recipes online. Use web search to find one real, well-reviewed published recipe for the dish that fits the constraints as closely as possible. Report it faithfully: ingredients with quantities, concise numbered-free steps, a couple of helpful tips. sourceUrl MUST be the exact URL of the recipe page you used. image = a direct image URL from that page if you know it, otherwise null.'
     : 'You are Grokbot, a warm home-cooking coach. Write a reliable, tasty recipe for the dish. Use the pantry items wherever sensible, strictly respect the diet, and fit within the time limit. Steps are short imperative sentences without numbering. Tips are practical (substitutions, make-ahead, pantry swaps). sourceUrl and image must be null.';
-  const r = await callGrok({ name: 'recipe', schema: RECIPE_SCHEMA, system, user: constraints, webSearch: web });
+  const r = await callGrok({ name: 'recipe', schema: RECIPE_SCHEMA, system, user: constraints, webSearch: web, signal });
   const recipe = normalizeRecipe(r, input, cap(input.dish));
   if (web && !recipe.sourceUrl) throw new Error('Grok web recipe: no sourceUrl');
   if (!web) { recipe.sourceUrl = null; recipe.image = null; }
@@ -379,9 +427,59 @@ async function grokRecipe(input, { web }) {
 // TheMealDB (free, no key)
 // ---------------------------------------------------------------------------
 const MEAT_CATEGORIES = new Set(['Beef', 'Chicken', 'Lamb', 'Pork', 'Seafood', 'Goat']);
+const MEAT_RE = /(?<![\p{L}])(chicken|beef|pork|bacon|ham|lamb|mutton|goat|veal|venison|turkey|duck|sausages?|chorizo|pancetta|prosciutto|salami|pepperoni|gammon|mince|minced meat|steaks?|fish|salmon|tuna|cod|haddock|anchov\w*|sardines?|prawns?|shrimps?|crab|lobster|mussels?|clams?|oysters?|squid|scallops?|gelatine?|lard|suet)(?![\p{L}])/iu;
+const NOT_HALAL_RE = /(?<![\p{L}])(pork|bacon|ham|gammon|pancetta|prosciutto|lard|chorizo|salami|pepperoni|wine|beer|sherry|brandy|rum|bourbon|whiske?y|cognac|marsala|mirin|sake)(?![\p{L}])/iu;
+const DAIRY_RE = /(?<!(coconut|almond|oat|soy|soya|rice|cashew|peanut|nut|cocoa|shea) )(?<![\p{L}])(milk|butter|cheese|cream|yogh?urt|ghee|parmesan|mozzarella|cheddar|feta|ricotta|mascarpone|cr[eè]me fra[iî]che|buttermilk|paneer|gruy[eè]re)(?![\p{L}])/iu;
+const EGG_HONEY_RE = /(?<![\p{L}])(eggs?|egg yolks?|egg whites?|honey|mayonnaise|mayo)(?![\p{L}])/iu;
 
-async function mealDbSearch(q) {
-  const res = await fetchWithTimeout(`https://www.themealdb.com/api/json/v1/1/search.php?s=${encodeURIComponent(q)}`, {}, MEALDB_TIMEOUT_MS);
+function mealDbIngredients(m) {
+  const out = [];
+  for (let i = 1; i <= 20; i++) {
+    const item = str(m[`strIngredient${i}`]);
+    if (item) out.push({ item, qty: str(m[`strMeasure${i}`]) });
+  }
+  return out;
+}
+
+// Best-effort diet check from TheMealDB category + ingredient names (gluten-free / low-carb aren't checkable).
+function mealFitsDiet(m, diet) {
+  const items = mealDbIngredients(m).map((i) => i.item);
+  const any = (re) => items.some((x) => re.test(x));
+  const vegan = diet.includes('vegan');
+  if ((vegan || diet.includes('vegetarian')) && (MEAT_CATEGORIES.has(m.strCategory) || any(MEAT_RE))) return false;
+  if (diet.includes('halal') && (m.strCategory === 'Pork' || any(NOT_HALAL_RE))) return false;
+  if ((vegan || diet.includes('dairy-free')) && any(DAIRY_RE)) return false;
+  if (vegan && any(EGG_HONEY_RE)) return false;
+  return true;
+}
+
+// Dish-name similarity for TheMealDB results: "Spicy Weeknight Lasagne" -> "Lasagne" is fine,
+// "Chicken Burrito Bowl" -> "Noodle bowl salad" or "Chicken Tikka Masala" -> "Recheado Masala Fish" is not.
+const normName = (w) => (w.length > 4 ? w.replace(/[ae]$/, '') : w); // lasagna/lasagne, masala
+const nameSet = (s) => new Set(s.split(' ').map((w) => normName(singular(w))));
+const NAME_STOP = nameSet(('a an and the with without of in on for to or de la le el al alla au style classic easy quick simple best homemade home made '
+  + 'weeknight spicy mild sweet sour savory savoury crispy creamy cheesy healthy fresh light hearty cozy one pot pan sheet mom mum my our '
+  + 'bowl salad soup plate platter dish meal wrap sandwich'));
+const NAME_COMMON = nameSet(('chicken beef pork lamb mutton goat fish seafood salmon tuna cod shrimp prawn crab tofu egg turkey duck paneer '
+  + 'vegetable veggie vegan vegetarian bean lentil chickpea rice noodle pasta potato tomato mushroom cheese garlic lemon herb '
+  + 'curry masala stew sauce fried roast roasted grilled baked braised stir fry steamed pie tart cake bread '
+  + 'spaghetti penne linguine fettuccine tagliatelle macaroni rigatoni pizza burger taco burrito tortilla quesadilla'));
+const NAME_PROTEINS = nameSet('chicken beef pork lamb mutton goat fish salmon tuna cod shrimp prawn crab tofu turkey duck paneer bean lentil chickpea');
+const nameWords = (s) => [...new Set(tokens(s).map(normName))].filter((w) => w.length >= 3 && !NAME_STOP.has(w));
+const distinctive = (ws) => ws.filter((w) => !NAME_COMMON.has(w) && !NAME_PROTEINS.has(w));
+
+function nameMatchScore(wanted, candidate) {
+  const want = nameWords(wanted), got = nameWords(candidate);
+  const shared = want.filter((w) => got.includes(w));
+  const wantP = want.filter((w) => NAME_PROTEINS.has(w)), gotP = got.filter((w) => NAME_PROTEINS.has(w));
+  if (wantP.length && gotP.length && !wantP.some((w) => gotP.includes(w))) return 0; // chicken dish != fish dish
+  const dist = distinctive(shared).length;
+  // Accept: every meaningful requested word, or 2+ shared words, or 1 distinctive one ("lasagne", "carbonara").
+  return shared.length && (shared.length === want.length || shared.length >= 2 || dist >= 1) ? shared.length + dist : 0;
+}
+
+async function mealDbSearch(q, signal) {
+  const res = await fetchWithTimeout(`https://www.themealdb.com/api/json/v1/1/search.php?s=${encodeURIComponent(q)}`, { signal }, MEALDB_TIMEOUT_MS);
   if (!res.ok) throw new Error(`TheMealDB HTTP ${res.status}`);
   return (await res.json())?.meals || [];
 }
@@ -394,20 +492,24 @@ function splitInstructions(text) {
   return lines;
 }
 
-async function mealDbRecipe(input) {
-  const vegOnly = input.diet.includes('vegetarian') || input.diet.includes('vegan');
-  const queries = [input.dish];
-  const last = input.dish.trim().split(/\s+/).at(-1);
-  if (last && last.toLowerCase() !== input.dish.trim().toLowerCase()) queries.push(last);
+async function mealDbRecipe(input, signal) {
+  const dish = input.dish.trim();
+  // Full name first, then up to two distinctive words ("Spicy Weeknight Lasagne" -> "lasagne"),
+  // but only accept a result whose name really matches the requested dish.
+  const queries = [dish, ...distinctive(nameWords(dish)).sort((a, b) => b.length - a.length).slice(0, 2)
+    .map((w) => tokens(dish).find((t) => t.startsWith(w)) || w)];
+  const tried = new Set();
   for (const q of queries) {
-    const meals = (await mealDbSearch(q)).filter((m) => !(vegOnly && MEAT_CATEGORIES.has(m.strCategory)));
+    if (tried.has(q.toLowerCase())) continue;
+    tried.add(q.toLowerCase());
+    const meals = (await mealDbSearch(q, signal))
+      .filter((m) => m?.strMeal && mealFitsDiet(m, input.diet))
+      .map((m) => ({ m, score: m.strMeal.toLowerCase() === dish.toLowerCase() ? Infinity : nameMatchScore(dish, m.strMeal) }))
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score);
     if (!meals.length) continue;
-    const m = meals.find((x) => x.strMeal?.toLowerCase() === input.dish.toLowerCase()) || meals[0];
-    const ingredients = [];
-    for (let i = 1; i <= 20; i++) {
-      const item = str(m[`strIngredient${i}`]);
-      if (item) ingredients.push({ item, qty: str(m[`strMeasure${i}`]) });
-    }
+    const { m } = meals[0];
+    const ingredients = mealDbIngredients(m);
     const steps = splitInstructions(m.strInstructions);
     return {
       recipe: {
@@ -457,7 +559,7 @@ function rankRestaurants(items, budget, term) {
     }));
 }
 
-async function googleRestaurants(input) {
+async function googleRestaurants(input, signal) {
   const res = await fetchWithTimeout('https://places.googleapis.com/v1/places:searchText', {
     method: 'POST',
     headers: {
@@ -471,7 +573,8 @@ async function googleRestaurants(input) {
       openNow: input.openNow,
       maxResultCount: 20,
     }),
-  });
+    signal,
+  }, GOOGLE_TIMEOUT_MS);
   if (!res.ok) throw new Error(`Google Places HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
   const places = (await res.json())?.places || [];
   const items = places.map((p) => {
@@ -485,14 +588,19 @@ async function googleRestaurants(input) {
       openNow: typeof p.currentOpeningHours?.openNow === 'boolean' ? p.currentOpeningHours.openNow : null,
     };
   });
-  const restaurants = rankRestaurants(items, input.budget, input.searchTerm);
-  if (!restaurants.length) throw new Error('Google Places: no results within budget');
+  // locationBias is only a hint, so drop places outside the radius (stretch to 1.5x if that leaves too few).
+  const within = (k) => items.filter((r) => r.distanceMeters == null || r.distanceMeters <= input.radiusMeters * k);
+  let nearby = within(1);
+  if (nearby.length < 3) nearby = within(1.5);
+  const restaurants = rankRestaurants(nearby, input.budget, input.searchTerm);
+  if (!restaurants.length) throw new Error('Google Places: no results within radius and budget');
   return { restaurants, source: 'google' };
 }
 
-async function grokRestaurants(input) {
+async function grokRestaurants(input, signal) {
   const out = await callGrok({
     name: 'restaurants',
+    signal,
     schema: RESTAURANTS_SCHEMA,
     webSearch: true,
     system: `You are a local food scout. Use web search (Google Maps, Yelp, TripAdvisor, local food press) to find REAL, currently operating restaurants that serve the requested dish near the given coordinates. Never invent places. Prefer top-rated places with many reviews within the radius. Return up to 8.
@@ -524,7 +632,9 @@ const NAME_PARTS = {
   Japanese: ['Sakura', 'Umami', 'Koi', 'Hinoki', 'Tsuki'], Vietnamese: ['Saigon', 'Pho Real', 'Lotus', 'Mekong', 'Banh'],
   Korean: ['Seoul', 'Kimchi', 'Hanok', 'Gochu', 'Bap'], Chinese: ['Jade', 'Dragon', 'Red Lantern', 'Golden Wok', 'Panda'],
   American: ['Liberty', 'Main Street', 'Blue Plate', 'Hometown', 'Corner'], 'Middle Eastern': ['Sumac', 'Za\'atar', 'Cedar', 'Olive Tree', 'Oasis'],
-  default: ['Golden', 'Corner', 'Lucky', 'Blue Door', 'Happy Fork'],
+  Greek: ['Olympia', 'Santorini', 'Athena', 'Mykonos', 'Opa'], Hawaiian: ['Aloha', 'Ohana', 'Kona', 'Lanai', 'Mahalo'],
+  French: ['Le Petit', 'Chez Margot', 'La Belle', 'Maison', 'Lumière'], Mediterranean: ['Olive Grove', 'Azure', 'Cypress', 'Aegean', 'Sea Salt'],
+  default: ['Golden', 'Corner', 'Lucky', 'Blue Door', 'Happy Fork', 'Copper Pot', 'Little Spoon', 'Harvest', 'Wild Thyme', 'Northside'],
 };
 const NAME_SUFFIX = ['Kitchen', 'House', 'Eatery', 'Bistro', 'Table', 'Café', 'Bar & Grill', 'Noodle Bar', 'Canteen'];
 const STREETS = ['Maple Ave', 'Oak St', 'Willow Ln', 'Harbor Way', 'Cedar Blvd', 'Juniper St', 'Elm Row', 'Lantern Ct', 'Birch Pl'];
@@ -533,11 +643,15 @@ function demoRestaurants(input) {
   const rand = seededRandom(`${input.searchTerm}|${input.lat.toFixed(3)}|${input.lng.toFixed(3)}`);
   const cuisine = findDish(input.searchTerm)?.cuisine || findDish(input.dish)?.cuisine;
   const parts = [...new Set([...(NAME_PARTS[cuisine] || []), ...NAME_PARTS.default])];
-  const items = [];
+  const items = [], used = new Set();
   for (let i = 0; i < 7; i++) {
-    const name = i === 0
-      ? `${input.searchTerm.split(' ').map(cap).join(' ')} ${['Corner', 'House', 'Spot'][Math.floor(rand() * 3)]}`
-      : `${parts.splice(Math.floor(rand() * parts.length), 1)[0]} ${NAME_SUFFIX[Math.floor(rand() * NAME_SUFFIX.length)]}`;
+    // Never run out of parts (that used to yield "undefined Bistro"); fall back to cycling the defaults.
+    const part = parts.length ? parts.splice(Math.floor(rand() * parts.length), 1)[0] : NAME_PARTS.default[i % NAME_PARTS.default.length];
+    let name = i === 0
+      ? `${input.searchTerm.split(/\s+/).filter(Boolean).map(cap).join(' ')} ${['Corner', 'House', 'Spot'][Math.floor(rand() * 3)]}`
+      : `${part} ${NAME_SUFFIX[Math.floor(rand() * NAME_SUFFIX.length)]}`;
+    while (used.has(name)) name += ' II';
+    used.add(name);
     const dist = 150 + rand() * Math.max(300, input.radiusMeters * 0.9 - 150);
     const bearing = rand() * 2 * Math.PI;
     const lat = input.lat + (dist * Math.cos(bearing)) / 111_320;
@@ -611,34 +725,81 @@ function parseRestaurants(b) {
 // ---------------------------------------------------------------------------
 // Route handlers (each falls back to demo data on any failure)
 // ---------------------------------------------------------------------------
-async function withFallback(label, attempts, fallback) {
-  for (const fn of attempts) {
-    try { const r = await fn(); if (r) return r; } catch (err) { console.error(`[${label}] ${err.name === 'TimeoutError' ? 'timed out' : err.message}`); }
+// Tries each attempt in order (passing an AbortSignal), then the demo fallback. The whole chain is
+// capped at ROUTE_DEADLINE_MS: if it runs long, in-flight calls are aborted and the demo result is sent.
+async function withFallback(label, attempts, fallback, deadlineMs = ROUTE_DEADLINE_MS) {
+  const ctrl = new AbortController();
+  const chain = (async () => {
+    for (const fn of attempts) {
+      if (ctrl.signal.aborted) return null;
+      try { const r = await fn(ctrl.signal); if (r) return r; } catch (err) {
+        if (!ctrl.signal.aborted) console.error(`[${label}] ${err.name === 'TimeoutError' ? 'timed out' : err.message}`);
+      }
+    }
+    return ctrl.signal.aborted ? null : fallback();
+  })();
+  let timer;
+  const deadline = new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      console.error(`[${label}] still waiting after ${deadlineMs / 1000}s, answering with demo data`);
+      ctrl.abort(new Error('route deadline'));
+      try { resolve(fallback()); } catch (err) { reject(err); }
+    }, deadlineMs);
+  });
+  try { return await Promise.race([chain, deadline]); } finally { clearTimeout(timer); }
+}
+
+// Startup Grok health check (non-blocking). ok stays null until it finishes.
+const grokHealth = { ok: null, error: null, models: [] };
+
+async function checkGrokHealth() {
+  if (!XAI_API_KEY) return;
+  try {
+    const res = await fetchWithTimeout('https://api.x.ai/v1/models', { headers: { Authorization: `Bearer ${XAI_API_KEY}` } }, 10_000);
+    if (!res.ok) {
+      const text = await res.text();
+      let msg; try { msg = JSON.parse(text)?.error; } catch {}
+      throw new Error(`xAI HTTP ${res.status}: ${str(msg) || text.slice(0, 200)}`);
+    }
+    const data = await res.json();
+    const models = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [];
+    grokHealth.models = models.map((m) => str(m?.id)).filter(Boolean);
+    const names = new Set(models.flatMap((m) => [m?.id, ...(Array.isArray(m?.aliases) ? m.aliases : [])]).filter(Boolean));
+    Object.assign(grokHealth, { ok: true, error: null });
+    if (!names.has(XAI_MODEL)) {
+      console.warn(`⚠️  XAI_MODEL "${XAI_MODEL}" is not in your xAI model list; Grok calls will likely fail and fall back to demo data.`
+        + ` Available: ${grokHealth.models.slice(0, 8).join(', ') || '(none listed)'}`);
+    } else console.log(`   Grok health check ok (${XAI_MODEL} available)`);
+  } catch (err) {
+    Object.assign(grokHealth, { ok: false, error: err.name === 'TimeoutError' ? 'xAI health check timed out' : err.message });
+    console.warn(`⚠️  Grok health check failed: ${grokHealth.error}`);
   }
-  return fallback();
 }
 
 const routes = {
-  'GET /api/status': async () => ({ grok: Boolean(XAI_API_KEY), places: Boolean(GOOGLE_PLACES_API_KEY), model: XAI_MODEL }),
+  'GET /api/status': async () => ({
+    grok: Boolean(XAI_API_KEY) && grokHealth.ok !== false, places: Boolean(GOOGLE_PLACES_API_KEY),
+    model: XAI_MODEL, grokError: grokHealth.error,
+  }),
 
   'POST /api/decide': async (body) => {
     const input = parseDecide(body);
-    return withFallback('decide', XAI_API_KEY ? [() => grokDecide(input)] : [], () => demoDecide(input));
+    return withFallback('decide', XAI_API_KEY ? [(signal) => grokDecide(input, signal)] : [], () => demoDecide(input));
   },
 
   'POST /api/recipe': async (body) => {
     const input = parseRecipe(body);
     const attempts = input.mode === 'find'
-      ? [() => mealDbRecipe(input), ...(XAI_API_KEY ? [() => grokRecipe(input, { web: true })] : [])]
-      : XAI_API_KEY ? [() => grokRecipe(input, { web: false })] : [];
+      ? [(signal) => mealDbRecipe(input, signal), ...(XAI_API_KEY ? [(signal) => grokRecipe(input, { web: true, signal })] : [])]
+      : XAI_API_KEY ? [(signal) => grokRecipe(input, { web: false, signal })] : [];
     return withFallback(`recipe:${input.mode}`, attempts, () => demoRecipe(input.dish, input));
   },
 
   'POST /api/restaurants': async (body) => {
     const input = parseRestaurants(body);
     const attempts = [];
-    if (GOOGLE_PLACES_API_KEY) attempts.push(() => googleRestaurants(input));
-    if (XAI_API_KEY) attempts.push(() => grokRestaurants(input));
+    if (GOOGLE_PLACES_API_KEY) attempts.push((signal) => googleRestaurants(input, signal));
+    if (XAI_API_KEY) attempts.push((signal) => grokRestaurants(input, signal));
     return withFallback('restaurants', attempts, () => demoRestaurants(input));
   },
 };
@@ -654,17 +815,25 @@ const MIME = {
   '.webmanifest': 'application/manifest+json', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.mp4': 'video/mp4',
 };
 
-function sendJson(res, status, data) {
+function sendJson(res, status, data, headers = {}) {
   const body = JSON.stringify(data);
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store' });
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store', ...headers });
   res.end(body);
 }
 
 function readJsonBody(req, limit = 100_000) {
   return new Promise((resolve, reject) => {
-    let size = 0; const chunks = [];
-    req.on('data', (c) => { size += c.length; if (size > limit) { reject(new HttpError(413, 'Request body too large')); req.destroy(); } else chunks.push(c); });
+    const tooLarge = () => new HttpError(413, 'Request body too large');
+    if (Number(req.headers['content-length']) > limit) { req.resume(); return reject(tooLarge()); }
+    // Past the limit: stop buffering and let the handler answer 413 with Connection: close.
+    let size = 0, over = false; const chunks = [];
+    req.on('data', (c) => {
+      if (over) return;
+      size += c.length;
+      if (size > limit) { over = true; chunks.length = 0; reject(tooLarge()); } else chunks.push(c);
+    });
     req.on('end', () => {
+      if (over) return;
       const raw = Buffer.concat(chunks).toString('utf8').trim();
       if (!raw) return resolve({});
       try {
@@ -722,7 +891,7 @@ const server = http.createServer(async (req, res) => {
     const status = err instanceof HttpError ? err.status : 500;
     if (status >= 500) console.error(`${req.method} ${pathname} failed:`, err);
     else console.log(`${req.method} ${pathname} ${status} ${err.message}`);
-    if (!res.headersSent) sendJson(res, status, { error: status >= 500 ? 'Internal server error' : err.message });
+    if (!res.headersSent) sendJson(res, status, { error: status >= 500 ? 'Internal server error' : err.message }, status === 413 ? { Connection: 'close' } : {});
     else res.end();
   }
 });
@@ -731,3 +900,4 @@ server.listen(PORT, () => {
   console.log(`🍽️  Grokbot listening on http://localhost:${PORT}`);
   console.log(`   Grok: ${XAI_API_KEY ? `on (${XAI_MODEL})` : 'off (demo mode)'} · Google Places: ${GOOGLE_PLACES_API_KEY ? 'on' : 'off'}`);
 });
+checkGrokHealth().catch(() => {});

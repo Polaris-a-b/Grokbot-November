@@ -3,7 +3,7 @@
 (() => {
   'use strict';
 
-  const API_TIMEOUT_MS = 40000;
+  const API_TIMEOUT_MS = 45000; // server caps its routes at ~35s; leave headroom
   const KEYS = {
     prefs: 'grokbot.prefs.v1',
     history: 'grokbot.history.v1',
@@ -44,6 +44,7 @@
 
   const SOURCE_LABELS = {
     grok: 'Grok',
+    'grok-web': 'Grok (searched the web)',
     themealdb: 'TheMealDB',
     google: 'Google Places',
     demo: 'the demo pantry',
@@ -203,9 +204,64 @@
     );
   }
 
+  /** A small note when Grok is up but this particular answer fell back to demo data. */
+  function fallbackNote(source) {
+    if (str(source).toLowerCase() !== 'demo' || serverStatus.grok !== true) return null;
+    return el('p', { class: 'fallback-note', text: '(Grok was busy — this one\'s from the demo pantry)' });
+  }
+
+  // ---------- weather (only when we already know where you are) ----------
+  const WEATHER_TTL_MS = 20 * 60 * 1000;
+  let weatherCache = null; // {key, at, promise}
+
+  function describeWeatherCode(c) {
+    if (c === 0) return 'clear skies';
+    if (c === 1 || c === 2) return 'partly cloudy';
+    if (c === 3) return 'overcast';
+    if (c === 45 || c === 48) return 'fog';
+    if (c >= 51 && c <= 57) return 'drizzle';
+    if ((c >= 61 && c <= 67) || (c >= 80 && c <= 82)) return 'rain';
+    if ((c >= 71 && c <= 77) || c === 85 || c === 86) return 'snow';
+    if (c >= 95 && c <= 99) return 'thunderstorms';
+    return '';
+  }
+
+  async function fetchWeatherText(lat, lng) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    try {
+      const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(3)}&longitude=${lng.toFixed(3)}&current=temperature_2m,weather_code`;
+      const res = await fetch(url, { signal: ctrl.signal, headers: { Accept: 'application/json' } });
+      if (!res.ok) return null;
+      const data = await res.json();
+      const cur = data && data.current;
+      const temp = cur ? num(cur.temperature_2m) : null;
+      if (temp == null) return null;
+      const code = num(cur.weather_code);
+      const desc = code == null ? '' : describeWeatherCode(code);
+      return `${Math.round(temp)}°C${desc ? `, ${desc}` : ''}`;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Resolves to a short weather string, or null. Never prompts for location. */
+  function getWeather() {
+    const c = state.coords;
+    if (!c || c.from === 'default' || !Number.isFinite(c.lat) || !Number.isFinite(c.lng)) return Promise.resolve(null);
+    const key = `${c.lat.toFixed(2)},${c.lng.toFixed(2)}`;
+    if (weatherCache && weatherCache.key === key && Date.now() - weatherCache.at < WEATHER_TTL_MS) return weatherCache.promise;
+    const promise = fetchWeatherText(c.lat, c.lng);
+    weatherCache = { key, at: Date.now(), promise };
+    promise.then((w) => { if (!w && weatherCache && weatherCache.promise === promise) weatherCache = null; });
+    return promise;
+  }
+
   // ---------- state ----------
   const state = {
-    dish: null,           // {name, cuisine, emoji, why, searchTerm, estCostCook, estCostOut}
+    dish: null,           // {name, cuisine, emoji, why, searchTerm, estCostCook, estCostOut, source}
     alternatives: [],     // [{name, cuisine, emoji}]
     exclude: [],          // session-only re-roll exclusions
     coords: null,         // {lat, lng, from: 'device'|'manual'|'default'}
@@ -217,19 +273,27 @@
   };
 
   // ---------- status badge ----------
+  const serverStatus = { grok: null, places: null, model: null, grokError: null };
+
   async function loadStatus() {
     const badge = $('#mode-badge');
     const text = $('#mode-text');
     try {
       const s = await api('/api/status', null, { timeout: 8000 });
-      if (s.grok) {
+      serverStatus.grok = s.grok === true;
+      serverStatus.places = s.places === true;
+      serverStatus.model = str(s.model) || null;
+      serverStatus.grokError = str(s.grokError) || null;
+      if (serverStatus.grok) {
         badge.dataset.mode = 'grok';
         text.textContent = 'Cooking with Grok';
-        if (s.model) badge.title = `Model: ${s.model}`;
+        if (serverStatus.model) badge.title = `Model: ${serverStatus.model}`;
       } else {
         badge.dataset.mode = 'demo';
         text.textContent = 'Demo kitchen';
-        badge.title = 'Running on demo data — no Grok key set';
+        badge.title = serverStatus.grokError
+          ? `Grok unavailable: ${serverStatus.grokError}`
+          : 'Running on demo data — no Grok key set';
       }
     } catch {
       badge.dataset.mode = 'offline';
@@ -419,10 +483,16 @@
     const recent = Array.from(new Set([...recentDishNames(), ...state.exclude])).slice(0, 25);
 
     try {
-      const data = await api('/api/decide', { ...prefs, recent }, { signal: ctrl.signal });
+      // only if a location is already known from the Eat-out flow; never prompts
+      const weather = await getWeather();
+      if (seq !== state.seq.decide) return null;
+      const body = { ...prefs, recent };
+      if (weather) body.weather = weather;
+      const data = await api('/api/decide', body, { signal: ctrl.signal });
       if (seq !== state.seq.decide) return null;
       const dish = normalizeDish(data.dish);
       if (!dish) throw new Error('Grokbot came back without a dish name.');
+      dish.source = str(data.source) || null;
       state.dish = dish;
       state.alternatives = (Array.isArray(data.alternatives) ? data.alternatives : [])
         .map((a) => ({ name: str(a && a.name), cuisine: str(a && a.cuisine), emoji: str(a && a.emoji, '🍽️') }))
@@ -475,7 +545,9 @@
         ),
       ),
       d.why ? el('p', { class: 'dish-why', text: d.why }) : null,
+      // costs are null after swapping to an alternative — then no cost row at all
       costs.length ? el('div', { class: 'costs' }, costs) : null,
+      fallbackNote(d.source),
       el('div', { class: 'alts-row' },
         altButtons.length ? el('span', { class: 'alts-label', text: 'Or maybe…' }) : null,
         altButtons,
@@ -505,9 +577,16 @@
       emoji: alt.emoji,
       why: `Alright, alright — ${alt.name} it is.`,
       searchTerm: alt.name.toLowerCase(),
+      // the estimates belonged to the previous dish; alternatives come without any,
+      // unless this is the original pick being swapped back in
+      estCostCook: alt.estCostCook ?? null,
+      estCostOut: alt.estCostOut ?? null,
     };
     // the old pick becomes an alternative, so you can change your mind back
-    state.alternatives[idx] = { name: prev.name, cuisine: prev.cuisine, emoji: prev.emoji };
+    state.alternatives[idx] = {
+      name: prev.name, cuisine: prev.cuisine, emoji: prev.emoji,
+      estCostCook: prev.estCostCook ?? null, estCostOut: prev.estCostOut ?? null,
+    };
     renderDish({ focus: true });
   }
 
@@ -602,7 +681,7 @@
       const data = await api('/api/recipe', body, { signal: ctrl.signal });
       if (seq !== state.seq.recipe) return;
       if (!data.recipe || typeof data.recipe !== 'object') throw new Error('The recipe card came back blank.');
-      out.replaceChildren(renderRecipe(data.recipe, dishAtStart));
+      out.replaceChildren(...[fallbackNote(data.source), renderRecipe(data.recipe, dishAtStart)].filter(Boolean));
       state.recipeLoadedFor = dishAtStart;
       btn.textContent = 'Write me another';
       setSource(data.source, 'recipe');
@@ -734,6 +813,7 @@
         state.coords = { lat: res.lat, lng: res.lng, from: 'device' };
         $('#lat').value = res.lat.toFixed(5);
         $('#lng').value = res.lng.toFixed(5);
+        getWeather(); // warm the cache for the next decide (silent, best-effort)
       }
       locating = false;
     }
@@ -750,6 +830,7 @@
       return;
     }
     state.coords = { lat, lng, from: 'manual' };
+    getWeather(); // warm the cache for the next decide (silent, best-effort)
     $('#loc-note').textContent = 'Got it. Change the numbers any time.';
     renderLocationLine();
     fetchRestaurants();
@@ -796,7 +877,7 @@
       const data = await api('/api/restaurants', body, { signal: ctrl.signal });
       if (seq !== state.seq.places) return;
       const list = Array.isArray(data.restaurants) ? data.restaurants.filter((r) => r && str(r.name)) : [];
-      out.replaceChildren(renderRestaurants(list, dishAtStart, body));
+      out.replaceChildren(...[fallbackNote(data.source), renderRestaurants(list, dishAtStart, body)].filter(Boolean));
       state.placesLoadedFor = dishAtStart;
       btn.textContent = 'Look again';
       setSource(data.source, 'list of restaurants');
@@ -874,13 +955,18 @@
   const autoDinner = $('#auto-dinner');
   const autoStatus = $('#auto-status');
   const autoPerm = $('#auto-perm');
-  const AUTO_WINDOW_MIN = 60; // fire if the tab is open within an hour after the set time
+  // A scheduled time fires only when the clock CROSSES it while this tab is open
+  // (lastAutoCheck < target <= now). Never on page load. If the tab was asleep for
+  // ages, a crossing older than this is considered stale and skipped.
+  const AUTO_STALE_MS = 60 * 60 * 1000;
+  let lastAutoCheck = null; // in memory only, so a reload never "catches up"
 
   const auto = Object.assign(
-    { enabled: false, lunch: '11:30', dinner: '17:30', fired: {} },
+    { enabled: false, lunch: '11:30', dinner: '17:30', lastFired: {} },
     store.get(KEYS.auto, {}) || {},
   );
-  if (!auto.fired || typeof auto.fired !== 'object') auto.fired = {};
+  delete auto.fired; // old format
+  if (!auto.lastFired || typeof auto.lastFired !== 'object') auto.lastFired = {};
 
   const validTime = (t) => typeof t === 'string' && /^\d{2}:\d{2}$/.test(t);
   const toMinutes = (t) => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
@@ -892,21 +978,24 @@
   }
 
   function saveAuto() {
-    // keep only today's fired markers
-    const today = todayKey();
-    for (const k of Object.keys(auto.fired)) if (!k.startsWith(today)) delete auto.fired[k];
     store.set(KEYS.auto, auto);
+  }
+
+  /** The Date at which `hhmm` falls on the calendar day of `base`. */
+  function targetOn(base, hhmm) {
+    const [h, m] = hhmm.split(':').map(Number);
+    const d = new Date(base); d.setHours(h, m, 0, 0);
+    return d;
   }
 
   function nextAutoText() {
     const now = new Date();
-    const nowMin = now.getHours() * 60 + now.getMinutes();
     const today = todayKey(now);
     const slots = ['lunch', 'dinner']
       .map((meal) => ({ meal, t: auto[meal], min: toMinutes(auto[meal]) }))
       .sort((a, b) => a.min - b.min);
-    // a slot is still "upcoming" today if it hasn't fired and we're not past its window
-    const upcoming = slots.find((s) => !auto.fired[`${today}-${s.meal}`] && nowMin - s.min < AUTO_WINDOW_MIN);
+    // upcoming today = still ahead on the clock and not already fired today
+    const upcoming = slots.find((s) => auto.lastFired[s.meal] !== today && targetOn(now, s.t) > now);
     const next = upcoming || slots[0];
     const when = upcoming ? 'today' : 'tomorrow';
     return `On ✓ Next up: ${next.meal} at ${formatClock(next.t)} ${when}.`;
@@ -973,20 +1062,30 @@
   }
 
   function checkAuto() {
-    if (!auto.enabled) return;
     const now = new Date();
-    const nowMin = now.getHours() * 60 + now.getMinutes();
-    const today = todayKey(now);
+    const prev = lastAutoCheck;
+    lastAutoCheck = now.getTime();
+    // first check after load only sets the baseline — a reload never fires
+    if (prev == null || !auto.enabled) { renderAutoStatus(); return; }
+
+    // the crossing may straddle midnight, so look at both calendar days
+    const days = todayKey(new Date(prev)) === todayKey(now) ? [now] : [new Date(prev), now];
+    let due = null;
     for (const meal of ['lunch', 'dinner']) {
       if (!validTime(auto[meal])) continue;
-      const target = toMinutes(auto[meal]);
-      const key = `${today}-${meal}`;
-      if (nowMin >= target && nowMin - target < AUTO_WINDOW_MIN && !auto.fired[key]) {
-        auto.fired[key] = true;
-        saveAuto();
-        runAutoDecide(meal);
-        break; // one at a time
+      for (const day of days) {
+        const t = targetOn(day, auto[meal]);
+        const ms = t.getTime();
+        if (!(prev < ms && ms <= now.getTime())) continue;
+        if (now.getTime() - ms > AUTO_STALE_MS) continue; // tab slept through it
+        if (auto.lastFired[meal] === todayKey(t)) continue; // already done that day
+        if (!due || ms > due.ms) due = { meal, ms, day: todayKey(t) };
       }
+    }
+    if (due) {
+      auto.lastFired[due.meal] = due.day;
+      saveAuto();
+      runAutoDecide(due.meal); // one at a time: the most recent crossing wins
     }
     renderAutoStatus();
   }
@@ -994,12 +1093,8 @@
   autoEnabled.addEventListener('change', async () => {
     auto.enabled = autoEnabled.checked;
     if (auto.enabled) {
-      // don't immediately fire for a time that already passed before switching on
-      const now = new Date();
-      const nowMin = now.getHours() * 60 + now.getMinutes();
-      for (const meal of ['lunch', 'dinner']) {
-        if (toMinutes(auto[meal]) < nowMin) auto.fired[`${todayKey(now)}-${meal}`] = true;
-      }
+      // times that already passed don't fire: only future crossings count
+      lastAutoCheck = Date.now();
       saveAuto();
       renderAutoStatus();
       const perm = await ensureNotificationPermission();
@@ -1017,8 +1112,9 @@
     auto[meal] = input.value;
     // changing the time re-arms today's slot if it's still ahead
     const now = new Date();
-    const key = `${todayKey(now)}-${meal}`;
-    if (toMinutes(input.value) >= now.getHours() * 60 + now.getMinutes()) delete auto.fired[key];
+    if (targetOn(now, input.value) > now) delete auto.lastFired[meal];
+    // don't let a time moved to just behind the clock count as a "crossing"
+    lastAutoCheck = Math.max(lastAutoCheck || 0, now.getTime());
     saveAuto();
     renderAutoStatus();
   }
@@ -1031,15 +1127,28 @@
     runAutoDecide(currentMeal(), { test: true });
   });
 
+  // ---------- fresh start (handy before going on stage) ----------
+  $('#fresh-start').addEventListener('click', () => {
+    if (!window.confirm('Fresh start? This clears your preferences, this week\'s table and autopilot, then reloads.')) return;
+    try {
+      const doomed = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('grokbot.')) doomed.push(k);
+      }
+      doomed.forEach((k) => localStorage.removeItem(k));
+    } catch { /* storage unavailable — nothing to clear */ }
+    location.reload();
+  });
+
   // ---------- boot ----------
   loadPrefs();
   setServings(2);
   renderHistory();
   if (!validTime(auto.lunch)) auto.lunch = '11:30';
   if (!validTime(auto.dinner)) auto.dinner = '17:30';
-  renderAutoStatus();
+  checkAuto(); // sets the baseline only; never fires on load
   loadStatus();
   setInterval(checkAuto, 15000);
-  setTimeout(checkAuto, 1500);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) checkAuto(); });
 })();
