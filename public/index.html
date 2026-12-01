@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Grokbot — supper, decided</title>
+  <meta name="description" content="Grokbot decides what you're eating, then helps you cook it or finds the best spot nearby.">
+  <meta name="theme-color" content="#f7efdf">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%8D%B2%3C/text%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@500;700&family=Fraunces:ital,opsz,wght,SOFT@0,9..144,400..800,100;1,9..144,400..700,100&family=Nunito:ital,wght@0,400;0,600;0,700;0,800;1,400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#table">Skip to the table</a>
+
+  <div class="tablecloth-edge" aria-hidden="true"></div>
+
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <div class="brand">
+        <svg class="brand-pot" viewBox="0 0 64 56" aria-hidden="true">
+          <path class="steam" d="M22 14c-4-4 4-6 0-11" />
+          <path class="steam" d="M32 12c-4-4 4-6 0-11" />
+          <path class="steam" d="M42 14c-4-4 4-6 0-11" />
+          <rect x="6" y="24" width="52" height="6" rx="3" class="pot-rim" />
+          <path d="M10 30h44v14a8 8 0 0 1-8 8H18a8 8 0 0 1-8-8z" class="pot-body" />
+          <path d="M10 34H3M54 34h7" class="pot-handle" />
+          <circle cx="24" cy="41" r="2.2" class="pot-dot" /><circle cx="32" cy="41" r="2.2" class="pot-dot" /><circle cx="40" cy="41" r="2.2" class="pot-dot" />
+        </svg>
+        <div>
+          <h1 class="wordmark">Grokbot</h1>
+          <p class="tagline">Supper, decided. You just show up hungry.</p>
+        </div>
+      </div>
+      <p class="mode-badge" id="mode-badge" data-mode="loading">
+        <span class="mode-dot" aria-hidden="true"></span>
+        <span id="mode-text">Warming up the stove…</span>
+      </p>
+    </div>
+    <div class="wrap">
+      <p class="mama-note" id="mama-note">Sit down, sweetheart — I've got dinner figured out.</p>
+    </div>
+  </header>
+
+  <main class="wrap layout" id="table">
+    <!-- LEFT: preferences + automation -->
+    <div class="col col-left">
+      <section class="card prefs-card" aria-labelledby="prefs-title">
+        <span class="tape tape-left" aria-hidden="true"></span>
+        <h2 id="prefs-title" class="card-title">Tonight's preferences</h2>
+        <p class="hand-note">Tell me a little, I'll handle the rest.</p>
+
+        <form id="prefs-form" class="prefs-form" novalidate>
+          <fieldset class="field">
+            <legend class="label">Which meal?</legend>
+            <div class="segmented" role="radiogroup" aria-label="Meal">
+              <input type="radio" name="meal" id="meal-lunch" value="lunch">
+              <label for="meal-lunch"><span aria-hidden="true">🥪</span> Lunch</label>
+              <input type="radio" name="meal" id="meal-dinner" value="dinner">
+              <label for="meal-dinner"><span aria-hidden="true">🍲</span> Dinner</label>
+            </div>
+          </fieldset>
+
+          <div class="field">
+            <label class="label" for="cravings">What are you craving?</label>
+            <input type="text" id="cravings" name="cravings" autocomplete="off" placeholder="something cozy… maybe noodles?">
+          </div>
+
+          <fieldset class="field">
+            <legend class="label">Any diet I should know about?</legend>
+            <div class="chips" id="diet-chips">
+              <label class="chip"><input type="checkbox" name="diet" value="vegetarian"><span>🥕 Vegetarian</span></label>
+              <label class="chip"><input type="checkbox" name="diet" value="vegan"><span>🌱 Vegan</span></label>
+              <label class="chip"><input type="checkbox" name="diet" value="gluten-free"><span>🌾 Gluten-free</span></label>
+              <label class="chip"><input type="checkbox" name="diet" value="dairy-free"><span>🥛 Dairy-free</span></label>
+              <label class="chip"><input type="checkbox" name="diet" value="halal"><span>🌙 Halal</span></label>
+              <label class="chip"><input type="checkbox" name="diet" value="low-carb"><span>🥩 Low-carb</span></label>
+            </div>
+          </fieldset>
+
+          <div class="field">
+            <label class="label" for="avoid">Anything you won't eat?</label>
+            <input type="text" id="avoid" name="avoid" autocomplete="off" placeholder="mushrooms, cilantro, olives…">
+          </div>
+
+          <fieldset class="field">
+            <legend class="label">Budget</legend>
+            <div class="segmented budget" role="radiogroup" aria-label="Budget">
+              <input type="radio" name="budget" id="budget-1" value="1">
+              <label for="budget-1" title="Cheap and cheerful"><span aria-hidden="true">$</span><span class="sr-only">Cheap and cheerful</span></label>
+              <input type="radio" name="budget" id="budget-2" value="2">
+              <label for="budget-2" title="Comfortable"><span aria-hidden="true">$$</span><span class="sr-only">Comfortable</span></label>
+              <input type="radio" name="budget" id="budget-3" value="3">
+              <label for="budget-3" title="A little treat"><span aria-hidden="true">$$$</span><span class="sr-only">A little treat</span></label>
+              <input type="radio" name="budget" id="budget-4" value="4">
+              <label for="budget-4" title="Special occasion"><span aria-hidden="true">$$$$</span><span class="sr-only">Special occasion</span></label>
+            </div>
+          </fieldset>
+
+          <div class="field">
+            <div class="label-row">
+              <label class="label" for="time">Time to cook</label>
+              <output id="time-out" for="time" class="pill-out">30 min</output>
+            </div>
+            <input type="range" id="time" name="time" min="15" max="90" step="5" value="30">
+            <div class="range-ends" aria-hidden="true"><span>15 min</span><span>1½ hrs</span></div>
+          </div>
+
+          <div class="field">
+            <label class="label" for="pantry">What's in the fridge?</label>
+            <textarea id="pantry" name="pantry" rows="2" placeholder="half an onion, eggs, leftover rice…"></textarea>
+          </div>
+        </form>
+      </section>
+
+      <section class="card automate-card" aria-labelledby="auto-title">
+        <span class="tape tape-right" aria-hidden="true"></span>
+        <p class="eyebrow">Automate it</p>
+        <h2 id="auto-title" class="card-title">Put supper on autopilot</h2>
+        <p class="muted">Every day at these times I'll decide for you and send a little note. Just keep this tab open — I'll keep an eye on the clock.</p>
+
+        <div class="switch-row">
+          <input type="checkbox" id="auto-enabled" role="switch" class="switch">
+          <label for="auto-enabled" class="switch-label">Decide automatically every day</label>
+        </div>
+
+        <div class="time-row">
+          <div class="field">
+            <label class="label" for="auto-lunch">Lunch at</label>
+            <input type="time" id="auto-lunch" value="11:30">
+          </div>
+          <div class="field">
+            <label class="label" for="auto-dinner">Dinner at</label>
+            <input type="time" id="auto-dinner" value="17:30">
+          </div>
+        </div>
+
+        <p class="auto-status" id="auto-status" aria-live="polite">Off — flip the switch and I'll handle it.</p>
+        <p class="auto-perm muted small" id="auto-perm" hidden></p>
+        <button type="button" class="btn btn-ghost" id="auto-test">
+          <span aria-hidden="true">⏰</span> Test it now
+        </button>
+      </section>
+    </div>
+
+    <!-- RIGHT: the table -->
+    <div class="col col-right">
+      <div class="decide-zone">
+        <button type="submit" form="prefs-form" class="btn btn-primary btn-decide" id="decide-btn">
+          <span class="btn-decide-icon" aria-hidden="true">🥄</span>
+          <span>Decide for me</span>
+        </button>
+        <p class="hand-note center">I'll pick — you just show up hungry.</p>
+      </div>
+
+      <section class="reveal" id="reveal" aria-live="polite" aria-busy="false" aria-label="Tonight's dish">
+        <div class="empty-plate" id="empty-plate">
+          <div class="plate" aria-hidden="true"><span class="plate-fork">🍴</span></div>
+          <p class="hand-note big">Your plate's waiting, dear.</p>
+          <p class="muted">Press <strong>Decide for me</strong> and I'll put something good on it.</p>
+        </div>
+      </section>
+
+      <section class="choices" id="choices" hidden aria-labelledby="choices-title">
+        <h2 class="choices-title" id="choices-title">So, sweetheart — how are we doing this?</h2>
+        <div class="choice-buttons">
+          <button type="button" class="choice choice-cook" id="choose-cook" aria-expanded="false" aria-controls="cook-panel">
+            <span class="choice-emoji" aria-hidden="true">🍳</span>
+            <span class="choice-text"><strong>Cook it</strong><small>I'll write you the recipe</small></span>
+          </button>
+          <button type="button" class="choice choice-out" id="choose-out" aria-expanded="false" aria-controls="out-panel">
+            <span class="choice-emoji" aria-hidden="true">🚗</span>
+            <span class="choice-text"><strong>Eat out</strong><small>Best spot nearby, in budget</small></span>
+          </button>
+        </div>
+      </section>
+
+      <!-- COOK PANEL -->
+      <section class="panel" id="cook-panel" hidden aria-labelledby="cook-title">
+        <h3 class="panel-title" id="cook-title"><span aria-hidden="true">🍳</span> Let's get cooking</h3>
+        <div class="panel-controls">
+          <fieldset class="field">
+            <legend class="label">Recipe</legend>
+            <div class="segmented" role="radiogroup" aria-label="Recipe source">
+              <input type="radio" name="recipe-mode" id="mode-generate" value="generate" checked>
+              <label for="mode-generate">Grok writes a recipe</label>
+              <input type="radio" name="recipe-mode" id="mode-find" value="find">
+              <label for="mode-find">Find a real recipe</label>
+            </div>
+          </fieldset>
+          <div class="field">
+            <span class="label" id="servings-label">Servings</span>
+            <div class="stepper" role="group" aria-labelledby="servings-label">
+              <button type="button" class="step-btn" id="serv-minus" aria-label="Fewer servings">−</button>
+              <output id="servings" aria-live="polite">2</output>
+              <button type="button" class="step-btn" id="serv-plus" aria-label="More servings">+</button>
+            </div>
+          </div>
+          <button type="button" class="btn btn-secondary" id="recipe-btn">Write it down</button>
+        </div>
+        <div id="recipe-out" class="panel-out" aria-live="polite"></div>
+      </section>
+
+      <!-- EAT OUT PANEL -->
+      <section class="panel" id="out-panel" hidden aria-labelledby="out-title">
+        <h3 class="panel-title" id="out-title"><span aria-hidden="true">🚗</span> Let's find you a table</h3>
+        <p class="location-line" id="location-line">Asking where you are…</p>
+        <form class="loc-form" id="loc-form" hidden novalidate>
+          <p class="muted small" id="loc-note">I couldn't find where you are, so I'm assuming San Francisco. Change it if you like.</p>
+          <div class="loc-fields">
+            <div class="field">
+              <label class="label" for="lat">Latitude</label>
+              <input type="number" id="lat" step="any" min="-90" max="90" value="37.7749" inputmode="decimal">
+            </div>
+            <div class="field">
+              <label class="label" for="lng">Longitude</label>
+              <input type="number" id="lng" step="any" min="-180" max="180" value="-122.4194" inputmode="decimal">
+            </div>
+            <button type="submit" class="btn btn-ghost">Use this spot</button>
+          </div>
+        </form>
+        <div class="panel-controls">
+          <div class="field">
+            <label class="label" for="radius">How far will you go?</label>
+            <select id="radius">
+              <option value="1000">1 km (a short walk)</option>
+              <option value="3000" selected>3 km (quick drive)</option>
+              <option value="5000">5 km</option>
+              <option value="10000">10 km (worth the trip)</option>
+            </select>
+          </div>
+          <div class="field check-field">
+            <input type="checkbox" id="open-now" checked>
+            <label for="open-now">Open now</label>
+          </div>
+          <button type="button" class="btn btn-secondary" id="restaurants-btn">Find a spot</button>
+        </div>
+        <div id="restaurants-out" class="panel-out" aria-live="polite"></div>
+      </section>
+
+      <section class="history card-lite" aria-labelledby="history-title">
+        <div class="history-head">
+          <h2 class="history-title" id="history-title">This week's table</h2>
+          <button type="button" class="link-btn" id="history-clear" hidden>Clear</button>
+        </div>
+        <ol class="history-list" id="history-list"></ol>
+        <p class="muted small" id="history-empty">Nothing on the table yet this week. Pick something and I'll remember it — so we don't have pasta five nights running.</p>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="tablecloth-edge" aria-hidden="true"></div>
+    <div class="wrap footer-inner">
+      <p id="source-note">Nothing cooked yet — the source of each dish will show up here.</p>
+      <p class="muted small">Made with love (and Grok) for the Grok hackathon. Automating the hardest question of the day.</p>
+    </div>
+  </footer>
+
+  <div class="toast-shelf" id="toasts" role="status" aria-live="polite"></div>
+
+  <template id="pot-template">
+    <div class="pot-loader">
+      <svg class="pot-svg" viewBox="0 0 140 120" aria-hidden="true">
+        <g class="steam-group">
+          <path class="steam s1" d="M50 34c-6-6 6-9 0-17" />
+          <path class="steam s2" d="M70 30c-6-6 6-9 0-17" />
+          <path class="steam s3" d="M90 34c-6-6 6-9 0-17" />
+        </g>
+        <g class="spoon">
+          <path d="M74 60 L104 8" class="spoon-handle" />
+          <ellipse cx="106" cy="6" rx="5" ry="3.4" transform="rotate(-60 106 6)" class="spoon-tip" />
+        </g>
+        <ellipse cx="70" cy="58" rx="54" ry="8" class="pot-rim" />
+        <path d="M18 58h104v32a18 18 0 0 1-18 18H36a18 18 0 0 1-18-18z" class="pot-body" />
+        <path d="M18 66H6M122 66h12" class="pot-handle" />
+        <circle cx="52" cy="82" r="3.5" class="pot-dot" /><circle cx="70" cy="82" r="3.5" class="pot-dot" /><circle cx="88" cy="82" r="3.5" class="pot-dot" />
+        <circle cx="60" cy="56" r="3" class="bubble b1" /><circle cx="82" cy="57" r="2.4" class="bubble b2" />
+      </svg>
+      <p class="pot-line hand-note big" data-role="line">Stirring the pot…</p>
+    </div>
+  </template>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+{
+  "name": "grokbot",
+  "version": "1.0.0",
+  "description": "Grokbot: automatically decides what to eat for lunch or dinner, then hands you a recipe or the best nearby restaurant.",
+  "type": "module",
+  "private": true,
+  "main": "server.js",
+  "engines": {
+    "node": ">=22.9"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.js",
+    "dev": "node --watch --env-file-if-exists=.env server.js"
+  },
+  "license": "MIT"
+}
