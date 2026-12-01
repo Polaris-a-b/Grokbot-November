@@ -181,9 +181,9 @@
       <section class="panel" id="cook-panel" hidden aria-labelledby="cook-title">
         <h3 class="panel-title" id="cook-title"><span aria-hidden="true">🍳</span> Let's get cooking</h3>
         <div class="panel-controls">
-          <fieldset class="field">
+          <fieldset class="field field-recipe-mode">
             <legend class="label">Recipe</legend>
-            <div class="segmented" role="radiogroup" aria-label="Recipe source">
+            <div class="segmented recipe-mode" role="radiogroup" aria-label="Recipe source">
               <input type="radio" name="recipe-mode" id="mode-generate" value="generate" checked>
               <label for="mode-generate">Grok writes a recipe</label>
               <input type="radio" name="recipe-mode" id="mode-find" value="find">
@@ -252,6 +252,7 @@
     <div class="wrap footer-inner">
       <p id="source-note">Nothing cooked yet — the source of each dish will show up here.</p>
       <p class="muted small">Made with love (and Grok) for the Grok hackathon. Automating the hardest question of the day.</p>
+      <button type="button" class="link-btn fresh-start" id="fresh-start" title="Clears everything Grokbot remembers in this browser, then reloads">Fresh start</button>
     </div>
   </footer>
 
